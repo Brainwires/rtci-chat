@@ -53,4 +53,4 @@ voprf.workspace = true
 console_error_panic_hook = "0.1"
 
 [dev-dependencies]
-serial_test = "3"
+serial_test = "4"
