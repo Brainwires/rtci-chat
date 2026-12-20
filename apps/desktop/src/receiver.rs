@@ -185,7 +185,7 @@ async fn run_session(
     slot.set_status("connecting");
 
     let (sample_tx, sample_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
-    let (keyframe_tx, mut keyframe_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (keyframe_tx, mut keyframe_rx) = tokio::sync::mpsc::channel::<()>(4);
     let decode_thread = {
         let slot = slot.clone();
         let stats = stats.clone();
@@ -324,7 +324,7 @@ fn drain_video(
 
 pub(crate) fn decode_loop(
     samples: std::sync::mpsc::Receiver<Vec<u8>>,
-    want_keyframe: tokio::sync::mpsc::UnboundedSender<()>,
+    want_keyframe: tokio::sync::mpsc::Sender<()>,
     slot: FrameSlot,
     stats: Arc<Stats>,
     force_bgra: bool,
@@ -341,7 +341,7 @@ pub(crate) fn decode_loop(
     while let Ok(sample) = samples.recv() {
         if !synced {
             if !sample.first().is_some_and(|b| b & 1 == 0) {
-                let _ = want_keyframe.send(());
+                let _ = want_keyframe.try_send(());
                 continue;
             }
             synced = true;
@@ -363,7 +363,7 @@ pub(crate) fn decode_loop(
                 stats.decode_errors.fetch_add(1, Ordering::Relaxed);
                 tracing::debug!("{err}");
                 synced = false;
-                let _ = want_keyframe.send(());
+                let _ = want_keyframe.try_send(());
             }
         }
     }

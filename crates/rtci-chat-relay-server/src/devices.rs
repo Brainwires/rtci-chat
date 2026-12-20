@@ -59,6 +59,8 @@ struct Entry<T> {
 /// successor when it closes.
 pub struct Registry<T> {
     accounts: HashMap<String, Vec<Entry<T>>>,
+    /// Secondary O(1) index mapping socket connection ID -> owning PeerId.
+    conn_index: HashMap<u64, String>,
     max_devices: usize,
 }
 
@@ -78,6 +80,7 @@ impl<T> Registry<T> {
     pub fn with_max_devices(max_devices: usize) -> Self {
         Self {
             accounts: HashMap::new(),
+            conn_index: HashMap::new(),
             max_devices,
         }
     }
@@ -97,6 +100,8 @@ impl<T> Registry<T> {
         if let Some(e) = entries.iter_mut().find(|e| e.slot == slot) {
             let old_conn = std::mem::replace(&mut e.conn, conn);
             let old = std::mem::replace(&mut e.socket, socket);
+            self.conn_index.remove(&old_conn);
+            self.conn_index.insert(conn, peer.to_owned());
             return Ok(Some((old_conn, old)));
         }
         if entries.len() >= max {
@@ -106,6 +111,7 @@ impl<T> Registry<T> {
             return Err(RegistryError::TooManyDevices);
         }
         entries.push(Entry { slot, conn, socket });
+        self.conn_index.insert(conn, peer.to_owned());
         Ok(None)
     }
 
@@ -118,6 +124,9 @@ impl<T> Registry<T> {
         let before = entries.len();
         entries.retain(|e| e.conn != conn);
         let removed = entries.len() != before;
+        if removed {
+            self.conn_index.remove(&conn);
+        }
         if entries.is_empty() {
             self.accounts.remove(peer);
         }
@@ -130,6 +139,7 @@ impl<T> Registry<T> {
         let entries = self.accounts.get_mut(peer)?;
         let i = entries.iter().position(|e| e.slot == slot)?;
         let e = entries.remove(i);
+        self.conn_index.remove(&e.conn);
         if entries.is_empty() {
             self.accounts.remove(peer);
         }
@@ -174,6 +184,12 @@ impl<T> Registry<T> {
             .iter()
             .find(|e| e.conn == conn)
             .map(|e| &e.socket)
+    }
+
+    /// O(1) lookup of a socket by its unique connection ID across all accounts.
+    pub fn socket_by_conn(&self, conn: u64) -> Option<&T> {
+        let peer = self.conn_index.get(&conn)?;
+        self.by_conn(peer, conn)
     }
 
     /// The ids of `peer`'s registered named devices, in registration order (RCP-014-MUST-061).
@@ -460,5 +476,29 @@ mod tests {
         s.revoke("on", &id(3), 0, all).unwrap();
         assert!(!s.is_revoked("on", &id(1)));
         assert_eq!(s.len(), 2);
+    }
+
+    #[test]
+    fn socket_by_conn_is_o1_and_tracks_replacements_and_removals() {
+        let mut r = Registry::new();
+        assert_eq!(r.register("alice", DeviceSlot::Named(id(1)), 10, "a1"), Ok(None));
+        assert_eq!(r.register("bob", DeviceSlot::Named(id(2)), 20, "b1"), Ok(None));
+        assert_eq!(r.socket_by_conn(10), Some(&"a1"));
+        assert_eq!(r.socket_by_conn(20), Some(&"b1"));
+        assert_eq!(r.socket_by_conn(999), None);
+
+        // Replacing the device updates the secondary index to the new conn_id.
+        assert_eq!(
+            r.register("alice", DeviceSlot::Named(id(1)), 11, "a2"),
+            Ok(Some((10, "a1")))
+        );
+        assert_eq!(r.socket_by_conn(10), None);
+        assert_eq!(r.socket_by_conn(11), Some(&"a2"));
+
+        // Removing by conn or by device clears the secondary index.
+        assert!(r.remove("alice", 11));
+        assert_eq!(r.socket_by_conn(11), None);
+        assert_eq!(r.remove_device("bob", DeviceSlot::Named(id(2))), Some((20, "b1")));
+        assert_eq!(r.socket_by_conn(20), None);
     }
 }

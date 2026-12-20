@@ -28,7 +28,10 @@ pub use admission::{
     RoomAdmissionToken, VerifiedParticipant, derive_room_id,
 };
 pub use error::SfuError;
-pub use room::{RtciChatSfuManager, RtciChatSfuRoom, sframe_audio_track, sframe_video_track};
+pub use room::{
+    DEFAULT_PLI_COOLDOWN, ParticipantRole, RtciChatSfuManager, RtciChatSfuRoom, sframe_audio_track,
+    sframe_video_track,
+};
 
 // Re-export core sans-I/O `rtci-sfu` building blocks so callers don't version-match `rtci-sfu`.
 pub use rtci_sfu::bwe::{
@@ -344,5 +347,264 @@ mod tests {
             .encrypt_frame(AUDIO_CONTEXT_ID, aud_aad, b"carol-zombie-frame")
             .unwrap();
         assert!(sframe_b.decrypt_frame(aud_aad, &stale_carol_ct).is_err());
+    }
+
+    fn make_member(seed: u8) -> (IdentityKeyPair, DeviceKeyPair, DeviceCertificate, AuthorizedMember) {
+        let ak = IdentityKeyPair::from_secret_bytes(&[seed; 32]);
+        let dk = DeviceKeyPair::from_secret_bytes(&[seed.wrapping_add(100); 32]);
+        let cert = DeviceCertificate::sign(&ak, &dk.public_key_bytes(), NOW);
+        let member = AuthorizedMember {
+            leaf_index: u32::from(seed),
+            peer_id: ak.peer_id(),
+            device_id: cert.device_id(),
+            device_key: dk.public_key_bytes(),
+        };
+        (ak, dk, cert, member)
+    }
+
+    #[test]
+    fn room_level_pli_coalescing_deduplicates_across_subscribers_and_respects_cooldown() {
+        let group_id = [0x42; 32];
+        let room_id = derive_room_id(&group_id, &[0x11; 16]);
+        let (_, dk_a, cert_a, m_a) = make_member(1);
+        let (_, dk_b, cert_b, m_b) = make_member(2);
+        let (_, dk_c, cert_c, m_c) = make_member(3);
+        let roster = AuthorizedRoster {
+            group_id,
+            epoch: 1,
+            members: vec![m_a, m_b, m_c],
+        };
+
+        let mut sfu = RtciChatSfuManager::new(RoomConfig::default());
+        sfu.create_room(room_id, roster);
+        sfu.policy_mut(&room_id)
+            .unwrap()
+            .set_pli_cooldown(std::time::Duration::from_millis(500));
+
+        let tok_a = RoomAdmissionToken::sign_with_nonce(
+            room_id,
+            group_id,
+            1,
+            1,
+            &dk_a,
+            &cert_a,
+            NOW + 1,
+            DEFAULT_ADMISSION_TOKEN_TTL_SECS,
+            [1; 16],
+        )
+        .unwrap();
+        let tok_b = RoomAdmissionToken::sign_with_nonce(
+            room_id,
+            group_id,
+            1,
+            2,
+            &dk_b,
+            &cert_b,
+            NOW + 1,
+            DEFAULT_ADMISSION_TOKEN_TTL_SECS,
+            [2; 16],
+        )
+        .unwrap();
+        let tok_c = RoomAdmissionToken::sign_with_nonce(
+            room_id,
+            group_id,
+            1,
+            3,
+            &dk_c,
+            &cert_c,
+            NOW + 1,
+            DEFAULT_ADMISSION_TOKEN_TTL_SECS,
+            [3; 16],
+        )
+        .unwrap();
+
+        let va = sfu
+            .admit_participant_with_role(&room_id, &tok_a, NOW + 2, ParticipantRole::Presenter)
+            .unwrap();
+        let vb = sfu
+            .admit_participant_with_role(&room_id, &tok_b, NOW + 2, ParticipantRole::Viewer)
+            .unwrap();
+        let vc = sfu
+            .admit_participant_with_role(&room_id, &tok_c, NOW + 2, ParticipantRole::Viewer)
+            .unwrap();
+
+        sfu.publish_track(&room_id, sframe_video_track("vid-1", &va.participant_id, None))
+            .unwrap();
+        sfu.subscribe(&room_id, &vb.participant_id, "vid-1", TrackPriority::Normal)
+            .unwrap();
+        sfu.subscribe(&room_id, &vc.participant_id, "vid-1", TrackPriority::Normal)
+            .unwrap();
+
+        let t0 = Instant::now();
+        let delta_pkt = rtp::Packet {
+            header: rtp::header::Header {
+                ssrc: 0x3333_4444,
+                sequence_number: 10,
+                timestamp: 90_000,
+                ..Default::default()
+            },
+            payload: Bytes::from_static(b"delta-frame-1"),
+        };
+
+        // First non-keyframe packet triggers a single room-coalesced PLI across both subscribers.
+        let (fwd0, plis0) = sfu.ingest_rtp(&room_id, t0, "vid-1", "h", false, &delta_pkt);
+        assert!(fwd0.is_empty(), "waiting for keyframe");
+        assert_eq!(plis0.len(), 1);
+        assert_eq!(plis0[0].publisher_id, va.participant_id);
+        assert_eq!(plis0[0].track_id, "vid-1");
+        assert_eq!(plis0[0].rid, "h");
+
+        // Second delta 100 ms later (within 500 ms room cooldown) -> suppressed (0 PLIs).
+        let mut delta2 = delta_pkt.clone();
+        delta2.header.sequence_number = 11;
+        let (_, plis1) = sfu.ingest_rtp(
+            &room_id,
+            t0 + std::time::Duration::from_millis(100),
+            "vid-1",
+            "h",
+            false,
+            &delta2,
+        );
+        assert!(plis1.is_empty(), "PLI within room cooldown must be coalesced");
+
+        // Different RID ("l") has an independent cooldown.
+        assert!(
+            sfu.request_keyframe(
+                &room_id,
+                "vid-1",
+                "l",
+                t0 + std::time::Duration::from_millis(100)
+            )
+            .is_some()
+        );
+
+        // Once 500 ms cooldown passes, PLI for ("vid-1", "h") is emitted again.
+        let mut delta3 = delta_pkt.clone();
+        delta3.header.sequence_number = 12;
+        let (_, plis2) = sfu.ingest_rtp(
+            &room_id,
+            t0 + std::time::Duration::from_millis(550),
+            "vid-1",
+            "h",
+            false,
+            &delta3,
+        );
+        assert_eq!(plis2.len(), 1);
+    }
+
+    #[test]
+    fn viewer_role_cannot_publish_and_subscription_pause_resume_controls_forwarding() {
+        let group_id = [0x55; 32];
+        let room_id = derive_room_id(&group_id, &[0x22; 16]);
+        let (_, dk_p, cert_p, m_p) = make_member(1);
+        let (_, dk_v, cert_v, m_v) = make_member(2);
+        let roster = AuthorizedRoster {
+            group_id,
+            epoch: 1,
+            members: vec![m_p, m_v],
+        };
+
+        let mut sfu = RtciChatSfuManager::new(RoomConfig::default());
+        sfu.create_room(room_id, roster);
+
+        let tok_p = RoomAdmissionToken::sign_with_nonce(
+            room_id,
+            group_id,
+            1,
+            1,
+            &dk_p,
+            &cert_p,
+            NOW + 1,
+            DEFAULT_ADMISSION_TOKEN_TTL_SECS,
+            [4; 16],
+        )
+        .unwrap();
+        let tok_v = RoomAdmissionToken::sign_with_nonce(
+            room_id,
+            group_id,
+            1,
+            2,
+            &dk_v,
+            &cert_v,
+            NOW + 1,
+            DEFAULT_ADMISSION_TOKEN_TTL_SECS,
+            [5; 16],
+        )
+        .unwrap();
+
+        let vp = sfu
+            .admit_participant_with_role(&room_id, &tok_p, NOW + 2, ParticipantRole::Presenter)
+            .unwrap();
+        let vv = sfu
+            .admit_participant_with_role(&room_id, &tok_v, NOW + 2, ParticipantRole::Viewer)
+            .unwrap();
+
+        assert_eq!(
+            sfu.policy(&room_id).unwrap().participant_role(&vp.participant_id),
+            Some(ParticipantRole::Presenter)
+        );
+        assert_eq!(
+            sfu.policy(&room_id).unwrap().participant_role(&vv.participant_id),
+            Some(ParticipantRole::Viewer)
+        );
+
+        // Viewer cannot publish tracks.
+        let err = sfu
+            .publish_track(
+                &room_id,
+                sframe_video_track("viewer-vid", &vv.participant_id, None),
+            )
+            .unwrap_err();
+        assert!(matches!(err, SfuError::PublishNotAllowed(_)));
+
+        // Presenter publishes and Viewer subscribes.
+        sfu.publish_track(
+            &room_id,
+            sframe_video_track("presenter-vid", &vp.participant_id, None),
+        )
+        .unwrap();
+        assert!(
+            sfu.subscribe(
+                &room_id,
+                &vv.participant_id,
+                "presenter-vid",
+                TrackPriority::Normal
+            )
+            .unwrap()
+        );
+
+        let t0 = Instant::now();
+        let kf = rtp::Packet {
+            header: rtp::header::Header {
+                ssrc: 0x7777_8888,
+                sequence_number: 1,
+                timestamp: 3000,
+                ..Default::default()
+            },
+            payload: Bytes::from_static(b"keyframe-1"),
+        };
+        let (fwd, _) = sfu.ingest_rtp(&room_id, t0, "presenter-vid", "", true, &kf);
+        assert_eq!(fwd.len(), 1);
+        assert_eq!(fwd[0].subscriber_id, vv.participant_id);
+
+        // Pause offscreen tile -> no packets forwarded to viewer.
+        assert!(
+            sfu.pause_subscription(&room_id, &vv.participant_id, "presenter-vid")
+                .unwrap()
+        );
+        let mut p2 = kf.clone();
+        p2.header.sequence_number = 2;
+        let (fwd_paused, _) = sfu.ingest_rtp(&room_id, t0, "presenter-vid", "", false, &p2);
+        assert!(fwd_paused.is_empty());
+
+        // Resume tile -> packets flow again.
+        assert!(
+            sfu.resume_subscription(&room_id, &vv.participant_id, "presenter-vid")
+                .unwrap()
+        );
+        let mut p3 = kf.clone();
+        p3.header.sequence_number = 3;
+        let (fwd_resumed, _) = sfu.ingest_rtp(&room_id, t0, "presenter-vid", "", true, &p3);
+        assert_eq!(fwd_resumed.len(), 1);
     }
 }

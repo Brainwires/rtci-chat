@@ -48,7 +48,7 @@ use zeroize::Zeroize;
 
 use crate::call::{
     AnswerOutcome, CallEnd, CallInfo, CallMedia, CallQuality, CallSignal, CallState,
-    ElsewhereDecision, EndOutcome, FrameSink, Legs, MediaEvent, OfferDecision, OutFrame, PathWatch,
+    ElsewhereDecision, EndOutcome, FrameReceiver, Legs, MediaEvent, OfferDecision, PathWatch,
     ReofferDecision, SiblingCalls, VideoChange, local_features, new_call_id,
 };
 use crate::reconnect::ProbeSchedule;
@@ -470,7 +470,7 @@ struct Call {
     remote_set: bool,
     pending_ice: Vec<RTCIceCandidateInit>,
     /// Our frames, until the connection exists (then a pump task owns it).
-    frames_rx: Option<mpsc::UnboundedReceiver<OutFrame>>,
+    frames_rx: Option<FrameReceiver>,
     /// The client's media end, until taken.
     media: Option<CallMedia>,
     media_tx: mpsc::Sender<MediaEvent>,
@@ -4017,7 +4017,7 @@ impl Engine {
 
     fn new_call(&mut self, call_id: String, peer: &str, video: bool, caller: Option<Route>) {
         let incoming = caller.is_some();
-        let (frames_tx, frames_rx) = mpsc::unbounded_channel();
+        let (frames_sink, frames_rx) = crate::call::frame_channel();
         let (media_tx, media_rx) = mpsc::channel(CALL_MEDIA_CAPACITY);
         let info = CallInfo {
             call_id: call_id.clone(),
@@ -4046,7 +4046,7 @@ impl Engine {
                 pending_ice: Vec::new(),
                 frames_rx: Some(frames_rx),
                 media: Some(CallMedia {
-                    frames: FrameSink(frames_tx),
+                    frames: frames_sink,
                     events: media_rx,
                 }),
                 media_tx,

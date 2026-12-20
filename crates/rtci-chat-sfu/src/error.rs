@@ -85,6 +85,10 @@ pub enum SfuError {
     #[error("participant {0} has not been admitted to this room")]
     ParticipantNotAdmitted(String),
 
+    /// Receive-only participant (`ParticipantRole::Viewer`) attempted to publish a track.
+    #[error("participant {0} has viewer role and cannot publish tracks")]
+    PublishNotAllowed(String),
+
     /// Attempted to publish an SFrame track with a payload-mutating codec rewriter (`Vp8` or
     /// `Vp9`), violating the zero-plaintext SFU invariant (RCP-013-MUST-014, MUST-015).
     #[error("forbidden payload-mutating codec rewriter {0} on SFrame-encrypted SFU track")]

@@ -20,6 +20,8 @@ import type {
   PeerConfig,
   PeerConnection,
   Platform,
+  RtpReceiver,
+  RtpSender,
 } from "./platform.ts";
 import {
   type AppEvent,
@@ -39,6 +41,57 @@ export const CALL_CONNECT_TIMEOUT_MS = 30_000;
 const CALL_PENDING_ICE_MAX = 64;
 const CALL_GATHER_CAP_MS = 3_000;
 const CALL_LATE_ICE_MAX = 16;
+/** Interactive low-latency jitter buffer target for incoming audio (ms). */
+const AUDIO_JITTER_BUFFER_TARGET_MS = 20;
+/** Interactive low-latency jitter buffer target for incoming video (ms). */
+const VIDEO_JITTER_BUFFER_TARGET_MS = 40;
+
+/**
+ * Prefer maintaining frame rate over resolution under bandwidth pressure when supported by the
+ * browser's `RTCRtpSender` (avoids choppy video during congestion).
+ */
+export function configureVideoSender(sender: unknown): void {
+  const s = sender as RtpSender | null | undefined;
+  if (
+    !s ||
+    typeof s.getParameters !== "function" ||
+    typeof s.setParameters !== "function"
+  ) {
+    return;
+  }
+  try {
+    const params = s.getParameters();
+    if (params && params.degradationPreference !== "maintain-framerate") {
+      params.degradationPreference = "maintain-framerate";
+      void s.setParameters(params).catch(() => {});
+    }
+  } catch { /* browser does not allow setting degradationPreference yet */ }
+}
+
+/**
+ * Hint a low interactive playout delay on an incoming `RTCRtpReceiver` using the W3C
+ * `jitterBufferTarget` (ms) when available, falling back to Chromium's `playoutDelayHint` (s).
+ */
+export function configureReceiverLowLatency(
+  receiver: RtpReceiver | undefined,
+  kind: string,
+): void {
+  if (!receiver || typeof receiver !== "object") return;
+  const targetMs = kind === "audio"
+    ? AUDIO_JITTER_BUFFER_TARGET_MS
+    : VIDEO_JITTER_BUFFER_TARGET_MS;
+  try {
+    if ("jitterBufferTarget" in receiver) {
+      receiver.jitterBufferTarget = targetMs;
+      return;
+    }
+  } catch { /* unsupported or read-only */ }
+  try {
+    if ("playoutDelayHint" in receiver) {
+      receiver.playoutDelayHint = targetMs / 1000;
+    }
+  } catch { /* unsupported or read-only */ }
+}
 
 /**
  * The `reason` of a call that failed because the microphone or camera could not be used
@@ -437,6 +490,7 @@ export class CallManager {
     }
     try {
       await sender.replaceTrack(next);
+      configureVideoSender(sender);
     } catch {
       stop();
       throw new EngineError("Media", "the camera could not be switched");
@@ -567,7 +621,10 @@ export class CallManager {
       const pc = host.platform.peerConnections(host.peerConfig());
       c.pc = pc;
       this.wire(c, pc);
-      for (const t of stream.getTracks()) pc.addTrack(t, stream);
+      for (const t of stream.getTracks()) {
+        const sender = pc.addTrack(t, stream);
+        if (t.kind === "video") configureVideoSender(sender);
+      }
       host.emit({ kind: "CallMedia", callId: c.callId });
       return pc;
     });
@@ -689,6 +746,7 @@ export class CallManager {
       });
     };
     pc.ontrack = (ev) => {
+      configureReceiverLowLatency(ev.receiver, ev.track.kind);
       const stream = ev.streams[0] ?? null;
       host.internal(() => {
         if (!this.alive(c) || c.pc !== pc || !stream || c.remote === stream) {

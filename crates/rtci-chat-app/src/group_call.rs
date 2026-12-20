@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -56,6 +56,126 @@ pub(crate) enum GroupCallInput {
     },
 }
 
+/// Audio Opus RTP payload type (RFC 7587).
+const AUDIO_PAYLOAD_TYPE: u8 = 111;
+/// Video VP8/VP9 RTP payload type.
+const VIDEO_PAYLOAD_TYPE: u8 = 96;
+/// Nominal Opus 20 ms frame duration at 48 kHz.
+const AUDIO_FRAME_SAMPLES: u32 = 960;
+/// Nominal 30 fps video frame duration at 90 kHz.
+const VIDEO_FRAME_TICKS: u32 = 3_000;
+/// RFC 6464 voice-activity threshold in -dBov (values < 60 indicate active speech).
+const VOICE_ACTIVITY_THRESHOLD_DBOV: u8 = 60;
+
+/// Per-track RTP header generator tracking SSRC, incrementing sequence number, and RTP timestamp
+/// progression (replacing the hardcoded static header stub).
+#[derive(Debug, Clone)]
+pub(crate) struct RtpStreamState {
+    ssrc: u32,
+    payload_type: u8,
+    clock_rate: u32,
+    default_step: u32,
+    seq: u16,
+    timestamp: u32,
+    sent_frames: u64,
+    last_sent: Option<Instant>,
+}
+
+impl RtpStreamState {
+    pub(crate) fn random(payload_type: u8, clock_rate: u32, default_step: u32) -> Self {
+        let mut ssrc = rand::rngs::OsRng.next_u32();
+        if ssrc == 0 {
+            ssrc = 1;
+        }
+        let seq = (rand::rngs::OsRng.next_u32() & 0xFFFF) as u16;
+        let timestamp = rand::rngs::OsRng.next_u32();
+        Self {
+            ssrc,
+            payload_type,
+            clock_rate,
+            default_step,
+            seq,
+            timestamp,
+            sent_frames: 0,
+            last_sent: None,
+        }
+    }
+
+    /// Generate the next RTP header at `now`, advancing sequence number by 1 and advancing the RTP
+    /// timestamp by elapsed clock ticks (or at least `default_step` so consecutive frames always
+    /// advance monotonically even when called in a tight loop).
+    pub(crate) fn next_header(
+        &mut self,
+        now: Instant,
+        marker: bool,
+    ) -> rtci_chat_rtc::rtci::rtp::header::Header {
+        if self.sent_frames > 0 {
+            let step = match self.last_sent {
+                Some(prev) => {
+                    let elapsed = now.saturating_duration_since(prev);
+                    let ticks = (elapsed.as_nanos() * u128::from(self.clock_rate)) / 1_000_000_000;
+                    if ticks == 0 {
+                        self.default_step
+                    } else {
+                        ticks.min(u128::from(self.clock_rate * 2)) as u32
+                    }
+                }
+                None => self.default_step,
+            };
+            self.seq = self.seq.wrapping_add(1);
+            self.timestamp = self.timestamp.wrapping_add(step);
+        }
+        self.sent_frames += 1;
+        self.last_sent = Some(now);
+        rtci_chat_rtc::rtci::rtp::header::Header {
+            version: 2,
+            marker,
+            payload_type: self.payload_type,
+            sequence_number: self.seq,
+            timestamp: self.timestamp,
+            ssrc: self.ssrc,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn frames_sent(&self) -> u64 {
+        self.sent_frames
+    }
+}
+
+/// Compute RFC 6464 client-to-mixer audio level (`0..=127` in `-dBov`, `127` = digital silence)
+/// and voice activity (`voice: bool`) from an audio payload buffer.
+///
+/// Interprets 16-bit little-endian PCM when length is even and >= 32 bytes, or computes RMS over
+/// unsigned byte energy otherwise. All-zero or empty buffers report silence `(127, false)`.
+pub(crate) fn compute_audio_level_rfc6464(payload: &[u8]) -> (u8, bool) {
+    if payload.is_empty() {
+        return (127, false);
+    }
+    let rms = if payload.len() >= 32 && payload.len().is_multiple_of(2) {
+        let mut sum_sq = 0.0f64;
+        let count = payload.len() / 2;
+        for chunk in payload.chunks_exact(2) {
+            let sample = f64::from(i16::from_le_bytes([chunk[0], chunk[1]])) / 32_768.0;
+            sum_sq += sample * sample;
+        }
+        (sum_sq / count as f64).sqrt()
+    } else {
+        let mut sum_sq = 0.0f64;
+        for &b in payload {
+            let norm = f64::from(b) / 255.0;
+            sum_sq += norm * norm;
+        }
+        (sum_sq / payload.len() as f64).sqrt()
+    };
+    if rms <= 1e-6 {
+        return (127, false);
+    }
+    let dbov = (-20.0 * rms.log10()).round().clamp(0.0, 127.0) as u8;
+    let voice = dbov < VOICE_ACTIVITY_THRESHOLD_DBOV;
+    (dbov, voice)
+}
+
 struct ActiveGroupCall {
     info: GroupCallInfo,
     room_id: [u8; 32],
@@ -65,6 +185,10 @@ struct ActiveGroupCall {
     member_devices: HashSet<[u8; 32]>,
     /// Mapping `hex(device_id) -> hex(peer_id)` for active-speaker event attribution.
     device_to_peer: HashMap<String, String>,
+    /// Per-track RTP sequence/timestamp/SSRC state for audio packets.
+    audio_rtp: RtpStreamState,
+    /// Per-track RTP sequence/timestamp/SSRC state for video packets.
+    video_rtp: RtpStreamState,
     /// Count of SFrame frames decrypted over `sfu_rtp` (useful for verification & stats).
     decrypted_frames: u64,
     /// Count of tampered/replayed/wrong-epoch SFrame frames rejected.
@@ -271,6 +395,8 @@ impl GroupCallManager {
                 cipher,
                 member_devices,
                 device_to_peer,
+                audio_rtp: RtpStreamState::random(AUDIO_PAYLOAD_TYPE, 48_000, AUDIO_FRAME_SAMPLES),
+                video_rtp: RtpStreamState::random(VIDEO_PAYLOAD_TYPE, 90_000, VIDEO_FRAME_TICKS),
                 decrypted_frames: 0,
                 rejected_frames: 0,
             },
@@ -457,7 +583,7 @@ impl GroupCallManager {
         plaintext: &[u8],
         sig: &SigHandle,
     ) -> Result<(), AppError> {
-        let Some(call) = self.calls.get(call_id) else {
+        let Some(call) = self.calls.get_mut(call_id) else {
             return Err(AppError::Group(format!("unknown group call {call_id}")));
         };
         let ctx_id = if video {
@@ -471,24 +597,22 @@ impl GroupCallManager {
                 .encrypt_frame(ctx_id, &[], plaintext)
                 .map_err(|e| AppError::Group(format!("SFrame encrypt: {e}")))?
         };
-        let mut hdr = rtci_chat_rtc::rtci::rtp::header::Header {
-            ssrc: 0x1020_3040,
-            sequence_number: 1,
-            timestamp: 960,
-            ..Default::default()
-        };
-        if !video {
+        let now = Instant::now();
+        let (mut hdr, keyframe_start) = if video {
+            let is_kf =
+                call.video_rtp.frames_sent() == 0 || plaintext.first().is_some_and(|b| b & 1 == 0);
+            (call.video_rtp.next_header(now, true), is_kf)
+        } else {
+            let (level, voice) = compute_audio_level_rfc6464(plaintext);
+            let mut hdr = call.audio_rtp.next_header(now, false);
             use rtci_chat_rtc::rtci::rtp::extension::audio_level_extension::AudioLevelExtension;
             use rtci_chat_rtc::rtci::shared::marshal::Marshal as _;
-            if let Ok(ext) = (AudioLevelExtension {
-                level: 10,
-                voice: true,
-            })
-            .marshal()
-            {
+            if let Ok(ext) = (AudioLevelExtension { level, voice }).marshal() {
                 let _ = hdr.set_extension(1, ext.freeze());
             }
-        }
+            (hdr, true)
+        };
+        let _ = &mut hdr;
         let pkt = rtci_chat_rtc::rtci::rtp::Packet {
             header: hdr,
             payload: bytes::Bytes::from(ct),
@@ -506,7 +630,7 @@ impl GroupCallManager {
             room_id: call.info.room_id.clone(),
             track_id,
             rid: None,
-            keyframe_start: Some(true),
+            keyframe_start: Some(keyframe_start),
             payload: BASE64.encode(&raw_rtp),
         });
         Ok(())
@@ -643,4 +767,56 @@ fn roster_to_json(roster: &AuthorizedRoster) -> Vec<SfuMemberJson> {
             device_key: hex::encode(m.device_key),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rtp_stream_state_increments_sequence_and_advances_timestamps() {
+        let t0 = Instant::now();
+        let mut audio = RtpStreamState::random(AUDIO_PAYLOAD_TYPE, 48_000, AUDIO_FRAME_SAMPLES);
+        let h0 = audio.next_header(t0, false);
+        let h1 = audio.next_header(t0 + Duration::from_millis(20), false);
+        let h2 = audio.next_header(t0 + Duration::from_millis(40), false);
+
+        assert_eq!(h0.version, 2);
+        assert_eq!(h0.payload_type, AUDIO_PAYLOAD_TYPE);
+        assert_eq!(h1.sequence_number, h0.sequence_number.wrapping_add(1));
+        assert_eq!(h2.sequence_number, h1.sequence_number.wrapping_add(1));
+        assert_eq!(h1.timestamp.wrapping_sub(h0.timestamp), 960);
+        assert_eq!(h2.timestamp.wrapping_sub(h1.timestamp), 960);
+        assert_eq!(h0.ssrc, h1.ssrc);
+        assert_ne!(h0.ssrc, 0);
+
+        let mut video = RtpStreamState::random(VIDEO_PAYLOAD_TYPE, 90_000, VIDEO_FRAME_TICKS);
+        let v0 = video.next_header(t0, true);
+        let v1 = video.next_header(t0 + Duration::from_millis(100), true);
+        assert_eq!(v1.sequence_number, v0.sequence_number.wrapping_add(1));
+        assert_eq!(v1.timestamp.wrapping_sub(v0.timestamp), 9_000);
+        assert!(v0.marker);
+        assert!(v1.marker);
+    }
+
+    #[test]
+    fn compute_audio_level_distinguishes_silence_and_speech() {
+        let silence = vec![0u8; 64];
+        assert_eq!(compute_audio_level_rfc6464(&silence), (127, false));
+        assert_eq!(compute_audio_level_rfc6464(&[]), (127, false));
+
+        // Loud 16-bit PCM signal (~ -6 dBov) -> voice = true, level < 20.
+        let mut loud_pcm = Vec::with_capacity(64);
+        for _ in 0..32 {
+            loud_pcm.extend_from_slice(&16_384i16.to_le_bytes());
+        }
+        let (lvl, voice) = compute_audio_level_rfc6464(&loud_pcm);
+        assert!(voice, "loud PCM should set voice=true (got level={lvl})");
+        assert!(lvl <= 10, "expected ~6 dBov, got {lvl}");
+
+        // Non-zero text/Opus payload also yields active speech level.
+        let (lvl_text, voice_text) = compute_audio_level_rfc6464(b"hello-active-speaker");
+        assert!(voice_text);
+        assert!(lvl_text < VOICE_ACTIVITY_THRESHOLD_DBOV);
+    }
 }
