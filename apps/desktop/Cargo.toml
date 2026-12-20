@@ -15,9 +15,9 @@ rtci-chat-rtc = { path = "../../crates/rtci-chat-rtc" }
 rtci-chat-app = { path = "../../crates/rtci-chat-app", features = ["keychain"] }
 # Call media: VP8 (libvpx dlopen via rtci-video), Opus + AEC3 + audio I/O (rtci-audio),
 # camera + pixel conversion + synthetic patterns (rtci-capture).
-rtci-audio = { version = "1.1.0", default-features = false, features = ["opus", "aec3", "audio-io"] }
-rtci-capture = { version = "1.1.0", default-features = false, features = ["synthetic", "convert", "camera"] }
-rtci-video = { version = "1.1.0", default-features = false, features = ["libvpx"] }
+rtci-audio = { version = "1.2.0", default-features = false, features = ["opus", "aec3", "audio-io"] }
+rtci-capture = { version = "1.2.0", default-features = false, features = ["synthetic", "convert", "camera"] }
+rtci-video = { version = "1.2.0", default-features = false, features = ["libvpx"] }
 
 # GPUI: exact pins, Cargo.lock committed; upgrades are their own train. gpui-pre is the
 # snapshot of zed@main that gpui-component publishes against (docs/m0-spike.md, "GPUI pin").
