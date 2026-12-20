@@ -56,7 +56,7 @@ use rtci::interceptor::{
 };
 use rtci::media_stream::{MediaStreamTrack, MediaStreamTrackId};
 use rtci::peer_connection::configuration::interceptor_registry::{
-    DefaultInterceptorOptions, register_default_interceptors_with_options,
+    CongestionFeedback, DefaultInterceptorOptions, register_default_interceptors_with_options,
     register_default_interceptors_without_congestion_control,
 };
 use rtci::peer_connection::configuration::media_engine::{
@@ -1248,6 +1248,7 @@ fn chrome_gcc_interceptor_options(cc: CongestionConfig) -> DefaultInterceptorOpt
     let max_bps = f64::from(cc.max_bps.max(cc.min_bps));
     let start_bps = f64::from(cc.initial_bps());
     let mut options = DefaultInterceptorOptions::default();
+    options.congestion_feedback = CongestionFeedback::Twcc;
     options.gcc_delay_estimator = DelayEstimator::Trendline;
     options.gcc_loss_based_estimator = LossBasedEstimator::LossBasedBweV2;
     options.gcc_one_decrease_per_round_trip = true;
