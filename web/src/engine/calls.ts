@@ -77,9 +77,7 @@ export function configureReceiverLowLatency(
   kind: string,
 ): void {
   if (!receiver || typeof receiver !== "object") return;
-  const targetMs = kind === "audio"
-    ? AUDIO_JITTER_BUFFER_TARGET_MS
-    : VIDEO_JITTER_BUFFER_TARGET_MS;
+  const targetMs = kind === "audio" ? AUDIO_JITTER_BUFFER_TARGET_MS : VIDEO_JITTER_BUFFER_TARGET_MS;
   try {
     if ("jitterBufferTarget" in receiver) {
       receiver.jitterBufferTarget = targetMs;

@@ -557,7 +557,9 @@ export interface PeerConnection {
     | null;
   ondatachannel: ((ev: { channel: DataChannel }) => void) | null;
   ontrack:
-    | ((ev: { track: MediaTrack; streams: readonly MediaStreamLike[]; receiver?: RtpReceiver }) => void)
+    | ((
+      ev: { track: MediaTrack; streams: readonly MediaStreamLike[]; receiver?: RtpReceiver },
+    ) => void)
     | null;
   createDataChannel(
     label: string,
