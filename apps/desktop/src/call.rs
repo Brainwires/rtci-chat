@@ -716,9 +716,7 @@ impl AudioWorker {
                     }
                 }
             }
-            if audio_received
-                && let Some(n) = neteq.as_mut()
-            {
+            if audio_received && let Some(n) = neteq.as_mut() {
                 let mut pulled = 0;
                 while now >= next_neteq_pull && pulled < 4 {
                     let _decision = n.get_audio_10ms(next_neteq_pull, &mut pcm_10ms);

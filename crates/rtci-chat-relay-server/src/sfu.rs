@@ -113,7 +113,9 @@ pub fn encode_binary_sfu_rtp(
 /// Decode a binary WebSocket SFU RTP frame.
 pub fn decode_binary_sfu_rtp(frame: &[u8]) -> Result<BinarySfuRtp<'_>, SfuServiceError> {
     if frame.len() < SFU_BINARY_RTP_FIXED_LEN || &frame[..4] != SFU_BINARY_RTP_MAGIC {
-        return Err(SfuServiceError::BadRequest("malformed binary SFU RTP header"));
+        return Err(SfuServiceError::BadRequest(
+            "malformed binary SFU RTP header",
+        ));
     }
     let mut room_id = [0u8; 32];
     room_id.copy_from_slice(&frame[4..36]);
@@ -122,14 +124,19 @@ pub fn decode_binary_sfu_rtp(frame: &[u8]) -> Result<BinarySfuRtp<'_>, SfuServic
     let track_len = usize::from(frame[37]);
     let rid_len = usize::from(frame[38]);
     if track_len == 0 || track_len > 128 || rid_len > 32 {
-        return Err(SfuServiceError::BadRequest("invalid binary SFU RTP metadata lengths"));
+        return Err(SfuServiceError::BadRequest(
+            "invalid binary SFU RTP metadata lengths",
+        ));
     }
     let header_end = SFU_BINARY_RTP_FIXED_LEN + track_len + rid_len;
     if frame.len() <= header_end {
-        return Err(SfuServiceError::BadRequest("truncated binary SFU RTP frame"));
+        return Err(SfuServiceError::BadRequest(
+            "truncated binary SFU RTP frame",
+        ));
     }
-    let track_id = std::str::from_utf8(&frame[SFU_BINARY_RTP_FIXED_LEN..SFU_BINARY_RTP_FIXED_LEN + track_len])
-        .map_err(|_| SfuServiceError::BadRequest("non-UTF8 track_id in binary SFU RTP"))?;
+    let track_id =
+        std::str::from_utf8(&frame[SFU_BINARY_RTP_FIXED_LEN..SFU_BINARY_RTP_FIXED_LEN + track_len])
+            .map_err(|_| SfuServiceError::BadRequest("non-UTF8 track_id in binary SFU RTP"))?;
     let rid = std::str::from_utf8(&frame[SFU_BINARY_RTP_FIXED_LEN + track_len..header_end])
         .map_err(|_| SfuServiceError::BadRequest("non-UTF8 rid in binary SFU RTP"))?;
     let rtp_bytes = &frame[header_end..];
@@ -474,7 +481,10 @@ impl SfuService {
     fn register_conn_membership(&self, conn_id: u64, room_id: [u8; 32], participant_id: String) {
         let mut map = self.conn_rooms.write().unwrap_or_else(|e| e.into_inner());
         let entries = map.entry(conn_id).or_default();
-        if !entries.iter().any(|(r, p)| r == &room_id && p == &participant_id) {
+        if !entries
+            .iter()
+            .any(|(r, p)| r == &room_id && p == &participant_id)
+        {
             entries.push((room_id, participant_id));
         }
     }
@@ -609,11 +619,9 @@ impl SfuService {
                 }
                 let published = match spec.kind.as_str() {
                     "audio" => sframe_audio_track(&spec.track_id, &verified.participant_id),
-                    "video" => sframe_video_track(
-                        &spec.track_id,
-                        &verified.participant_id,
-                        spec.dd_ext_id,
-                    ),
+                    "video" => {
+                        sframe_video_track(&spec.track_id, &verified.participant_id, spec.dd_ext_id)
+                    }
                     _ => {
                         return Err(SfuServiceError::BadRequest(
                             "track kind must be audio|video",
@@ -659,12 +667,9 @@ impl SfuService {
                 for other in &all_participants {
                     if other != &verified.participant_id {
                         for tid in &new_track_ids {
-                            let _ = room.manager.subscribe(
-                                &room_id,
-                                other,
-                                tid,
-                                TrackPriority::Normal,
-                            );
+                            let _ =
+                                room.manager
+                                    .subscribe(&room_id, other, tid, TrackPriority::Normal);
                         }
                     }
                 }
@@ -790,9 +795,9 @@ impl SfuService {
         let mut allocations = Vec::new();
         if let (Some(sub_id), Some(bwe_bps)) = (req.subscriber_id.as_deref(), req.bwe_bps) {
             room.subscriber_bwe.insert(sub_id.to_owned(), bwe_bps);
-            let allocs = room
-                .manager
-                .update_subscriber_bwe(&room_id, sub_id, Instant::now(), bwe_bps);
+            let allocs =
+                room.manager
+                    .update_subscriber_bwe(&room_id, sub_id, Instant::now(), bwe_bps);
             for a in allocs {
                 allocations.push(SfuAllocationJson {
                     track_id: a.track_id,
@@ -872,9 +877,9 @@ impl SfuService {
 
         let now = Instant::now();
         let mut room = room_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (fwd, plis) = room
-            .manager
-            .ingest_rtp(&room_id, now, track_id, rid, keyframe_start, &pkt);
+        let (fwd, plis) =
+            room.manager
+                .ingest_rtp(&room_id, now, track_id, rid, keyframe_start, &pkt);
         let events = room.manager.drain_events(&room_id);
         let dominant_speaker = events.into_iter().rev().find_map(|ev| match ev {
             RoomEvent::ActiveSpeakerChanged { change, .. } => change.dominant,
@@ -1340,7 +1345,10 @@ mod tests {
             .unwrap();
         assert!(res1.forwarded.is_empty());
         assert_eq!(res1.keyframe_requests.len(), 1);
-        assert_eq!(res1.keyframe_requests[0].publisher_id, p_resp.participant_id);
+        assert_eq!(
+            res1.keyframe_requests[0].publisher_id,
+            p_resp.participant_id
+        );
         assert_eq!(res1.keyframe_requests[0].conn_id, Some(100));
         assert_eq!(res1.keyframe_requests[0].track_id, "p-vid");
         assert_eq!(res1.keyframe_requests[0].rid, "h");

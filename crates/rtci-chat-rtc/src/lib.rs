@@ -62,7 +62,6 @@ use rtci::peer_connection::configuration::interceptor_registry::{
 use rtci::peer_connection::configuration::media_engine::{
     MIME_TYPE_OPUS, MIME_TYPE_RTX, MIME_TYPE_VP8, MIME_TYPE_VP9, MediaEngine, RTCPacketTime,
 };
-use rtci::rtp_transceiver::rtp_sender::RTCRtpHeaderExtensionEncryption;
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtci::peer_connection::configuration::{RTCConfigurationBuilder, RTCIceTransportPolicy};
 use rtci::peer_connection::event::{RTCDataChannelEvent, RTCPeerConnectionEvent, RTCTrackEvent};
@@ -82,6 +81,7 @@ use rtci::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndicatio
 use rtci::rtp::codec::dependency_descriptor::DEPENDENCY_DESCRIPTOR_URI;
 use rtci::rtp::codec::sframe::{SFramePayloadOrigin, SFramePayloader, SFrameReassembler};
 use rtci::rtp::packetizer::Packetizer;
+use rtci::rtp_transceiver::rtp_sender::RTCRtpHeaderExtensionEncryption;
 use rtci::rtp_transceiver::rtp_sender::{
     RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters,
     RTCRtpEncodingParameters, RTCRtpHeaderExtensionCapability, RTCRtpRtxParameters, RtpCodecKind,
@@ -3409,14 +3409,20 @@ mod tests {
         };
         let opts = chrome_gcc_interceptor_options(cc);
         assert_eq!(opts.gcc_delay_estimator, DelayEstimator::Trendline);
-        assert_eq!(opts.gcc_loss_based_estimator, LossBasedEstimator::LossBasedBweV2);
+        assert_eq!(
+            opts.gcc_loss_based_estimator,
+            LossBasedEstimator::LossBasedBweV2
+        );
         assert!(opts.gcc_one_decrease_per_round_trip);
         assert!(opts.recovery_probing);
         assert_eq!(opts.pacer_queue_overflow, PacerQueueOverflow::Drop);
         assert!(!opts.pacer_audio_in_share);
         assert!(!opts.video_red_ulpfec);
         assert!(!opts.video_flexfec);
-        assert_eq!(opts.audio_level_encryption, RTCRtpHeaderExtensionEncryption::Clear);
+        assert_eq!(
+            opts.audio_level_encryption,
+            RTCRtpHeaderExtensionEncryption::Clear
+        );
         assert_eq!(opts.congestion_min_bitrate, 120_000.0);
         assert_eq!(opts.congestion_max_bitrate, 3_000_000.0);
         assert_eq!(opts.congestion_start_bitrate, 300_000.0);

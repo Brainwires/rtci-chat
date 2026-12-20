@@ -481,8 +481,14 @@ mod tests {
     #[test]
     fn socket_by_conn_is_o1_and_tracks_replacements_and_removals() {
         let mut r = Registry::new();
-        assert_eq!(r.register("alice", DeviceSlot::Named(id(1)), 10, "a1"), Ok(None));
-        assert_eq!(r.register("bob", DeviceSlot::Named(id(2)), 20, "b1"), Ok(None));
+        assert_eq!(
+            r.register("alice", DeviceSlot::Named(id(1)), 10, "a1"),
+            Ok(None)
+        );
+        assert_eq!(
+            r.register("bob", DeviceSlot::Named(id(2)), 20, "b1"),
+            Ok(None)
+        );
         assert_eq!(r.socket_by_conn(10), Some(&"a1"));
         assert_eq!(r.socket_by_conn(20), Some(&"b1"));
         assert_eq!(r.socket_by_conn(999), None);
@@ -498,7 +504,10 @@ mod tests {
         // Removing by conn or by device clears the secondary index.
         assert!(r.remove("alice", 11));
         assert_eq!(r.socket_by_conn(11), None);
-        assert_eq!(r.remove_device("bob", DeviceSlot::Named(id(2))), Some((20, "b1")));
+        assert_eq!(
+            r.remove_device("bob", DeviceSlot::Named(id(2))),
+            Some((20, "b1"))
+        );
         assert_eq!(r.socket_by_conn(20), None);
     }
 }

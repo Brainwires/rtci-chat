@@ -31,10 +31,10 @@ use rtci_chat_relay_server::sfu::{
     SFU_BINARY_RTP_MAGIC, SfuForwardResult, SfuJoinRequest, SfuLayersRequest, SfuRosterRequest,
     SfuService, decode_binary_sfu_rtp, encode_binary_sfu_rtp, sfu_router,
 };
-use rtci_chat_sfu::ParticipantRole;
 use rtci_chat_relay_server::storage::{RelayMessageStore, SealedMailboxStore, StoreOutcome};
 use rtci_chat_relay_server::telemetry::{ClientStats, TelemetryBatch, handle_telemetry};
 use rtci_chat_relay_server::ws_conn::WsConnection;
+use rtci_chat_sfu::ParticipantRole;
 
 use axum::{
     Json, Router,
@@ -4553,11 +4553,9 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     send_error(&tx, "sfu_disabled", "SFU is disabled on this relay");
                     continue;
                 };
-                let (Some(room_id_hex), Some(pid), Some(track_id)) = (
-                    incoming.room_id,
-                    incoming.participant_id,
-                    incoming.track_id,
-                ) else {
+                let (Some(room_id_hex), Some(pid), Some(track_id)) =
+                    (incoming.room_id, incoming.participant_id, incoming.track_id)
+                else {
                     send_error(
                         &tx,
                         "invalid_sfu_frame",

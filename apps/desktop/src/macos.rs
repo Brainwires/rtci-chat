@@ -13,10 +13,9 @@ use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
     CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferPool,
-    CVPixelBufferUnlockBaseAddress, kCVPixelBufferHeightKey,
-    kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferPixelFormatTypeKey,
-    kCVPixelBufferPoolMinimumBufferCountKey, kCVPixelBufferWidthKey,
-    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVReturnSuccess,
+    CVPixelBufferUnlockBaseAddress, kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey,
+    kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferPoolMinimumBufferCountKey,
+    kCVPixelBufferWidthKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVReturnSuccess,
 };
 
 use crate::frame::I420Frame;
@@ -236,7 +235,9 @@ mod tests {
         }
         // Dropping and requesting another buffer of the same size reuses the pool cleanly.
         drop(buffer);
-        let second = PixelBuffer::from_i420(&frame).expect("pooled pixel buffer").0;
+        let second = PixelBuffer::from_i420(&frame)
+            .expect("pooled pixel buffer")
+            .0;
         assert_eq!(CVPixelBufferGetWidth(&second), 6);
         assert_eq!(CVPixelBufferGetHeight(&second), 4);
     }

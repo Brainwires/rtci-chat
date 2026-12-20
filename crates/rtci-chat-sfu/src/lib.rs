@@ -349,7 +349,14 @@ mod tests {
         assert!(sframe_b.decrypt_frame(aud_aad, &stale_carol_ct).is_err());
     }
 
-    fn make_member(seed: u8) -> (IdentityKeyPair, DeviceKeyPair, DeviceCertificate, AuthorizedMember) {
+    fn make_member(
+        seed: u8,
+    ) -> (
+        IdentityKeyPair,
+        DeviceKeyPair,
+        DeviceCertificate,
+        AuthorizedMember,
+    ) {
         let ak = IdentityKeyPair::from_secret_bytes(&[seed; 32]);
         let dk = DeviceKeyPair::from_secret_bytes(&[seed.wrapping_add(100); 32]);
         let cert = DeviceCertificate::sign(&ak, &dk.public_key_bytes(), NOW);
@@ -428,8 +435,11 @@ mod tests {
             .admit_participant_with_role(&room_id, &tok_c, NOW + 2, ParticipantRole::Viewer)
             .unwrap();
 
-        sfu.publish_track(&room_id, sframe_video_track("vid-1", &va.participant_id, None))
-            .unwrap();
+        sfu.publish_track(
+            &room_id,
+            sframe_video_track("vid-1", &va.participant_id, None),
+        )
+        .unwrap();
         sfu.subscribe(&room_id, &vb.participant_id, "vid-1", TrackPriority::Normal)
             .unwrap();
         sfu.subscribe(&room_id, &vc.participant_id, "vid-1", TrackPriority::Normal)
@@ -465,7 +475,10 @@ mod tests {
             false,
             &delta2,
         );
-        assert!(plis1.is_empty(), "PLI within room cooldown must be coalesced");
+        assert!(
+            plis1.is_empty(),
+            "PLI within room cooldown must be coalesced"
+        );
 
         // Different RID ("l") has an independent cooldown.
         assert!(
@@ -540,11 +553,15 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            sfu.policy(&room_id).unwrap().participant_role(&vp.participant_id),
+            sfu.policy(&room_id)
+                .unwrap()
+                .participant_role(&vp.participant_id),
             Some(ParticipantRole::Presenter)
         );
         assert_eq!(
-            sfu.policy(&room_id).unwrap().participant_role(&vv.participant_id),
+            sfu.policy(&room_id)
+                .unwrap()
+                .participant_role(&vv.participant_id),
             Some(ParticipantRole::Viewer)
         );
 
