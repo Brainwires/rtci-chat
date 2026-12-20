@@ -99,6 +99,7 @@ type ConnMap = Arc<std::sync::RwLock<HashMap<u64, Socket>>>;
 
 /// Deliver forwarded SFU RTP packets, room-coalesced PLIs, and active-speaker events using O(1)
 /// `ConnMap` lookups and graceful slow-viewer layer down-switching (never WS-1008 disconnect).
+#[allow(clippy::too_many_arguments)]
 fn deliver_sfu_forward(
     sfu: &SfuService,
     conns: &ConnMap,

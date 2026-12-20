@@ -444,6 +444,8 @@ impl SfuRoomState {
     }
 }
 
+type ConnRoomsIndex = RwLock<HashMap<u64, Vec<([u8; 32], String)>>>;
+
 /// Stateful zero-plaintext SFU service managing rooms with per-room lock sharding,
 /// role separation (`Presenter` vs `Viewer`), room-coalesced PLI propagation,
 /// binary WS RTP framing, and graceful slow-viewer layer down-switching.
@@ -451,7 +453,7 @@ pub struct SfuService {
     /// Per-room sharded state: read-locked on hot path, write-locked only on room create/remove.
     rooms: RwLock<HashMap<[u8; 32], Arc<StdMutex<SfuRoomState>>>>,
     /// Reverse index `ws_conn_id -> [(room_id, participant_id)]` for O(rooms_joined) disconnect cleanup.
-    conn_rooms: RwLock<HashMap<u64, Vec<([u8; 32], String)>>>,
+    conn_rooms: ConnRoomsIndex,
 }
 
 impl Default for SfuService {
@@ -844,7 +846,8 @@ impl SfuService {
         let pids: Vec<String> = room
             .ws_participants
             .iter()
-            .filter_map(|(pid, &cid)| (cid == conn_id).then(|| pid.clone()))
+            .filter(|&(_, &cid)| cid == conn_id)
+            .map(|(pid, _)| pid.clone())
             .collect();
         for pid in pids {
             room.binary_rtp_participants.insert(pid);

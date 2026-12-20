@@ -3378,7 +3378,7 @@ mod tests {
             RTP_OUTBOUND_MTU,
             111,
             0x5566_7788,
-            Box::new(rtci::rtp::codec::opus::OpusPayloader::default()),
+            Box::new(rtci::rtp::codec::opus::OpusPayloader),
             Box::new(rtci::rtp::sequence::new_fixed_sequencer(1)),
             48_000,
         );
