@@ -27,7 +27,6 @@ pub struct VideoView {
     slot: FrameSlot,
     stats: Arc<Stats>,
     current: Option<Current>,
-    seen_sequence: u64,
     presented: u64,
     first_frame_at: Option<Instant>,
     exit_after: Option<Duration>,
@@ -43,14 +42,15 @@ impl VideoView {
         exit_after: Option<Duration>,
         cx: &mut Context<Self>,
     ) -> Self {
-        // Poll the slot at ~120 Hz and repaint only when a new picture arrived. Decode never
-        // touches this thread.
+        // Event-driven wakeup: sleep completely until FrameSlot::publish or set_status fires
+        // (zero idle wakeups instead of a 125 Hz polling timer per video tile).
+        let slot_watch = slot.clone();
+        let initial_version = slot.version();
         cx.spawn(async move |this, cx| {
+            let mut seen = initial_version;
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(8))
-                    .await;
-                if this.update(cx, |view, cx| view.tick(cx)).is_err() {
+                seen = slot_watch.wait_for_update(seen).await;
+                if this.update(cx, |view, cx| view.on_slot_update(cx)).is_err() {
                     break;
                 }
             }
@@ -60,7 +60,6 @@ impl VideoView {
             slot,
             stats,
             current: None,
-            seen_sequence: 0,
             presented: 0,
             first_frame_at: None,
             exit_after,
@@ -76,23 +75,8 @@ impl VideoView {
         view
     }
 
-    fn tick(&mut self, cx: &mut Context<Self>) {
-        let (sequence, ..) = self.slot.info();
-        if sequence != self.seen_sequence {
-            self.seen_sequence = sequence;
-            cx.notify();
-        }
-        if let (Some(first), Some(limit)) = (self.first_frame_at, self.exit_after)
-            && first.elapsed() >= limit
-        {
-            println!(
-                "spike-window presented={} decoded={} path={}",
-                self.presented,
-                self.stats.decoded.load(Ordering::Relaxed),
-                self.path
-            );
-            cx.quit();
-        }
+    fn on_slot_update(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
     }
 
     fn take_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -125,6 +109,21 @@ impl VideoView {
             self.first_frame_at = Some(Instant::now());
             if !self.preview {
                 println!("spike-window first-frame path={}", self.path);
+            }
+            if let Some(limit) = self.exit_after {
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(limit).await;
+                    let _ = this.update(cx, |view, cx| {
+                        println!(
+                            "spike-window presented={} decoded={} path={}",
+                            view.presented,
+                            view.stats.decoded.load(Ordering::Relaxed),
+                            view.path
+                        );
+                        cx.quit();
+                    });
+                })
+                .detach();
             }
         }
     }

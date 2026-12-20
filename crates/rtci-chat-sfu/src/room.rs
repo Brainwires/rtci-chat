@@ -11,7 +11,7 @@
 //!   `MAX_ADMISSION_NONCE_CACHE = 4096`, MUST-021).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rtci::rtp;
 use rtci::rtp::extension::audio_level_extension::AudioLevelExtension;
@@ -23,6 +23,7 @@ use rtci_sfu::rewrite::CodecRewriter;
 use rtci_sfu::room::{
     ForwardedPacket, KeyframeRequest, PublishedTrack, Room, RoomConfig, RoomEvent, RoomManager,
 };
+use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
 use crate::admission::{
@@ -31,16 +32,38 @@ use crate::admission::{
 };
 use crate::error::SfuError;
 
+/// Default room-wide PLI coalescing cooldown per `(track_id, rid)`.
+///
+/// Multiple subscribers requesting a keyframe for the same `(track_id, rid)` within this window
+/// coalesce into a single upstream PLI to the publisher, preventing PLI storms on join/switch.
+pub const DEFAULT_PLI_COOLDOWN: Duration = Duration::from_millis(500);
+
+/// SFU participant role separating publishers from receive-only viewers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ParticipantRole {
+    /// Can publish tracks and subscribe to tracks.
+    #[default]
+    Presenter,
+    /// Receive-only: cannot publish tracks and does not trigger O(N^2) viewer-to-viewer
+    /// subscription fanout.
+    Viewer,
+}
+
 /// Policy-enforced SFU room wrapping `rtci_sfu::room::Room` (RCP-013).
 pub struct RtciChatSfuRoom {
     room_id: [u8; 32],
     group_id: [u8; 32],
     roster: AuthorizedRoster,
     admitted: HashMap<String, VerifiedParticipant>,
+    roles: HashMap<String, ParticipantRole>,
     tracks_per_participant: HashMap<String, HashSet<String>>,
+    track_publishers: HashMap<String, String>,
     consumed_nonce_order: VecDeque<[u8; 16]>,
     consumed_nonces: HashSet<[u8; 16]>,
     audio_level_ext_id: Option<u8>,
+    pli_cooldown: Duration,
+    last_pli: HashMap<(String, String), Instant>,
 }
 
 impl RtciChatSfuRoom {
@@ -52,10 +75,14 @@ impl RtciChatSfuRoom {
             group_id,
             roster,
             admitted: HashMap::new(),
+            roles: HashMap::new(),
             tracks_per_participant: HashMap::new(),
+            track_publishers: HashMap::new(),
             consumed_nonce_order: VecDeque::new(),
             consumed_nonces: HashSet::new(),
             audio_level_ext_id: Some(1),
+            pli_cooldown: DEFAULT_PLI_COOLDOWN,
+            last_pli: HashMap::new(),
         }
     }
 
@@ -105,6 +132,40 @@ impl RtciChatSfuRoom {
     #[must_use]
     pub fn is_admitted(&self, participant_id: &str) -> bool {
         self.admitted.contains_key(participant_id)
+    }
+
+    /// Role of an admitted participant (`Presenter` or `Viewer`).
+    #[must_use]
+    pub fn participant_role(&self, participant_id: &str) -> Option<ParticipantRole> {
+        self.roles.get(participant_id).copied()
+    }
+
+    /// Current room-level PLI coalescing cooldown per `(track_id, rid)`.
+    #[must_use]
+    pub const fn pli_cooldown(&self) -> Duration {
+        self.pli_cooldown
+    }
+
+    /// Configure the room-level PLI coalescing cooldown per `(track_id, rid)`.
+    pub fn set_pli_cooldown(&mut self, cooldown: Duration) {
+        self.pli_cooldown = cooldown;
+    }
+
+    /// Room-level PLI coalescing check per `(track_id, rid)`. Returns `true` and records `now`
+    /// only if no PLI for `(track_id, rid)` was emitted within `self.pli_cooldown`.
+    fn allow_pli(&mut self, track_id: &str, rid: &str, now: Instant) -> bool {
+        let key = (track_id.to_owned(), rid.to_owned());
+        if let Some(&last) = self.last_pli.get(&key)
+            && now.saturating_duration_since(last) < self.pli_cooldown
+        {
+            return false;
+        }
+        self.last_pli.insert(key, now);
+        true
+    }
+
+    fn clear_pli_for_track(&mut self, track_id: &str) {
+        self.last_pli.retain(|(tid, _), _| tid != track_id);
     }
 
     fn record_nonce(&mut self, nonce: [u8; 16]) -> Result<(), SfuError> {
@@ -186,7 +247,8 @@ impl RtciChatSfuManager {
         self.policies.keys().copied().collect()
     }
 
-    /// Verify `token` and admit the participant into `room_id` (RCP-013-MUST-019, MUST-021).
+    /// Verify `token` and admit the participant into `room_id` as a [`ParticipantRole::Presenter`]
+    /// (RCP-013-MUST-019, MUST-021).
     ///
     /// On any verification, replay, or resource-limit failure, room state is left untouched.
     pub fn admit_participant(
@@ -194,6 +256,18 @@ impl RtciChatSfuManager {
         room_id: &[u8; 32],
         token: &RoomAdmissionToken,
         now_secs: u64,
+    ) -> Result<VerifiedParticipant, SfuError> {
+        self.admit_participant_with_role(room_id, token, now_secs, ParticipantRole::Presenter)
+    }
+
+    /// Verify `token` and admit the participant into `room_id` with an explicit
+    /// [`ParticipantRole`] (`Presenter` or receive-only `Viewer`).
+    pub fn admit_participant_with_role(
+        &mut self,
+        room_id: &[u8; 32],
+        token: &RoomAdmissionToken,
+        now_secs: u64,
+        role: ParticipantRole,
     ) -> Result<VerifiedParticipant, SfuError> {
         let policy = self
             .policies
@@ -220,6 +294,7 @@ impl RtciChatSfuManager {
         policy
             .admitted
             .insert(verified.participant_id.clone(), verified.clone());
+        policy.roles.insert(verified.participant_id.clone(), role);
 
         let hex_id = hex::encode(room_id);
         self.inner
@@ -227,6 +302,35 @@ impl RtciChatSfuManager {
             .join(verified.participant_id.clone());
 
         Ok(verified)
+    }
+
+    /// Update an admitted participant's role. Demoting a participant to [`ParticipantRole::Viewer`]
+    /// immediately unpublishes any tracks they owned.
+    pub fn set_participant_role(
+        &mut self,
+        room_id: &[u8; 32],
+        participant_id: &str,
+        role: ParticipantRole,
+    ) -> Result<(), SfuError> {
+        let policy = self
+            .policies
+            .get_mut(room_id)
+            .ok_or(SfuError::RoomMismatch)?;
+        if !policy.admitted.contains_key(participant_id) {
+            return Err(SfuError::ParticipantNotAdmitted(participant_id.to_owned()));
+        }
+        policy.roles.insert(participant_id.to_owned(), role);
+        if role == ParticipantRole::Viewer
+            && let Some(tracks) = policy.tracks_per_participant.remove(participant_id)
+        {
+            let room = self.inner.room_mut(hex::encode(room_id));
+            for tid in tracks {
+                policy.track_publishers.remove(&tid);
+                policy.clear_pli_for_track(&tid);
+                room.unpublish_track(&tid);
+            }
+        }
+        Ok(())
     }
 
     /// Advance a room's authorized roster to a strictly newer MLS epoch, immediately evicting any
@@ -267,7 +371,13 @@ impl RtciChatSfuManager {
         let room = self.inner.room_mut(hex_id);
         for pid in &evicted {
             policy.admitted.remove(pid);
-            policy.tracks_per_participant.remove(pid);
+            policy.roles.remove(pid);
+            if let Some(tracks) = policy.tracks_per_participant.remove(pid) {
+                for tid in tracks {
+                    policy.track_publishers.remove(&tid);
+                    policy.clear_pli_for_track(&tid);
+                }
+            }
             room.leave(pid, now);
         }
         Ok(evicted)
@@ -284,7 +394,13 @@ impl RtciChatSfuManager {
             return false;
         };
         policy.admitted.remove(participant_id);
-        policy.tracks_per_participant.remove(participant_id);
+        policy.roles.remove(participant_id);
+        if let Some(tracks) = policy.tracks_per_participant.remove(participant_id) {
+            for tid in tracks {
+                policy.track_publishers.remove(&tid);
+                policy.clear_pli_for_track(&tid);
+            }
+        }
         self.inner
             .room_mut(hex::encode(room_id))
             .leave(participant_id, now)
@@ -316,6 +432,9 @@ impl RtciChatSfuManager {
         if !policy.admitted.contains_key(&track.publisher_id) {
             return Err(SfuError::ParticipantNotAdmitted(track.publisher_id));
         }
+        if policy.roles.get(&track.publisher_id).copied() == Some(ParticipantRole::Viewer) {
+            return Err(SfuError::PublishNotAllowed(track.publisher_id));
+        }
 
         let tracks = policy
             .tracks_per_participant
@@ -329,6 +448,9 @@ impl RtciChatSfuManager {
             });
         }
         tracks.insert(track.track_id.clone());
+        policy
+            .track_publishers
+            .insert(track.track_id.clone(), track.publisher_id.clone());
 
         self.inner
             .room_mut(hex::encode(room_id))
@@ -342,6 +464,8 @@ impl RtciChatSfuManager {
             for set in policy.tracks_per_participant.values_mut() {
                 set.remove(track_id);
             }
+            policy.track_publishers.remove(track_id);
+            policy.clear_pli_for_track(track_id);
         }
         self.inner
             .room_mut(hex::encode(room_id))
@@ -383,6 +507,79 @@ impl RtciChatSfuManager {
         self.inner
             .room_mut(hex::encode(room_id))
             .unsubscribe(subscriber_id, track_id)
+    }
+
+    /// Pause a subscriber's subscription to `track_id` (e.g. for an offscreen or hidden video tile).
+    pub fn pause_subscription(
+        &mut self,
+        room_id: &[u8; 32],
+        subscriber_id: &str,
+        track_id: &str,
+    ) -> Result<bool, SfuError> {
+        let policy = self.policies.get(room_id).ok_or(SfuError::RoomMismatch)?;
+        if !policy.admitted.contains_key(subscriber_id) {
+            return Err(SfuError::ParticipantNotAdmitted(subscriber_id.to_owned()));
+        }
+        Ok(self
+            .inner
+            .room_mut(hex::encode(room_id))
+            .set_subscription_paused(subscriber_id, track_id, true))
+    }
+
+    /// Resume a previously paused subscription to `track_id`.
+    pub fn resume_subscription(
+        &mut self,
+        room_id: &[u8; 32],
+        subscriber_id: &str,
+        track_id: &str,
+    ) -> Result<bool, SfuError> {
+        let policy = self.policies.get(room_id).ok_or(SfuError::RoomMismatch)?;
+        if !policy.admitted.contains_key(subscriber_id) {
+            return Err(SfuError::ParticipantNotAdmitted(subscriber_id.to_owned()));
+        }
+        Ok(self
+            .inner
+            .room_mut(hex::encode(room_id))
+            .set_subscription_paused(subscriber_id, track_id, false))
+    }
+
+    /// Pin or unpin a manual simulcast RID for a subscriber's subscription.
+    pub fn set_subscription_layer(
+        &mut self,
+        room_id: &[u8; 32],
+        subscriber_id: &str,
+        track_id: &str,
+        rid: Option<String>,
+    ) -> Result<bool, SfuError> {
+        let policy = self.policies.get(room_id).ok_or(SfuError::RoomMismatch)?;
+        if !policy.admitted.contains_key(subscriber_id) {
+            return Err(SfuError::ParticipantNotAdmitted(subscriber_id.to_owned()));
+        }
+        Ok(self
+            .inner
+            .room_mut(hex::encode(room_id))
+            .set_subscription_layer(subscriber_id, track_id, rid))
+    }
+
+    /// Request a keyframe (PLI) for `(track_id, rid)` using room-level coalescing across all
+    /// subscribers. Returns `Some(KeyframeRequest)` if the cooldown elapsed and the track exists.
+    pub fn request_keyframe(
+        &mut self,
+        room_id: &[u8; 32],
+        track_id: &str,
+        rid: &str,
+        now: Instant,
+    ) -> Option<KeyframeRequest> {
+        let policy = self.policies.get_mut(room_id)?;
+        let publisher_id = policy.track_publishers.get(track_id)?.clone();
+        if !policy.allow_pli(track_id, rid, now) {
+            return None;
+        }
+        Some(KeyframeRequest {
+            publisher_id,
+            track_id: track_id.to_owned(),
+            rid: rid.to_owned(),
+        })
     }
 
     /// Update a subscriber's bandwidth estimate and compute priority-weighted multi-track layer
@@ -430,11 +627,7 @@ impl RtciChatSfuManager {
             return (Vec::new(), Vec::new());
         };
         let audio_ext_id = policy.audio_level_ext_id;
-        let publisher_id = policy
-            .tracks_per_participant
-            .iter()
-            .find(|(_, set)| set.contains(track_id))
-            .map(|(pid, _)| pid.clone());
+        let publisher_id = policy.track_publishers.get(track_id).cloned();
 
         let hex_id = hex::encode(room_id);
         let room = self.inner.room_mut(hex_id);
@@ -447,7 +640,20 @@ impl RtciChatSfuManager {
             room.observe_audio_level(pid, level_ext, now);
         }
 
-        let (forwarded, plis) = room.ingest_rtp(now, track_id, rid, keyframe_start, packet);
+        let (forwarded, raw_plis) = room.ingest_rtp(now, track_id, rid, keyframe_start, packet);
+
+        // Coalesce PLI cooldown per (track_id, rid) across the entire room so many subscribers
+        // joining or switching layers never trigger a PLI storm against the publisher.
+        let coalesced_plis = if raw_plis.is_empty() {
+            raw_plis
+        } else if let Some(policy) = self.policies.get_mut(room_id) {
+            raw_plis
+                .into_iter()
+                .filter(|req| policy.allow_pli(&req.track_id, &req.rid, now))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         // Debug-assert the zero-plaintext payload immutability invariant (RCP-013-MUST-014).
         debug_assert!(
@@ -457,7 +663,7 @@ impl RtciChatSfuManager {
             "SFU must never mutate SFrame-encrypted RTP payload bytes"
         );
 
-        (forwarded, plis)
+        (forwarded, coalesced_plis)
     }
 
     /// Advance room timers (e.g., silent active-speaker expiration).

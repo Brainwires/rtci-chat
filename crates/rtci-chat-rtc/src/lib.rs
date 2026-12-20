@@ -41,7 +41,7 @@
 
 #![warn(missing_docs)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -51,14 +51,13 @@ use bytes::{Bytes, BytesMut};
 use rtci::ice::NominationAcceptance;
 use rtci::ice::mdns::MulticastDnsMode;
 use rtci::interceptor::{
-    GccHandle, GccInterceptorBuilder, Interceptor as _, PassThroughInterceptor, Registry,
-    RtcpSessionBuilder, Slot,
+    CongestionControlHandle, DelayEstimator, LossBasedEstimator, PacerBuilder, PacerQueueOverflow,
+    PerRtpSession, Registry, Slot,
 };
 use rtci::media_stream::{MediaStreamTrack, MediaStreamTrackId};
 use rtci::peer_connection::configuration::interceptor_registry::{
-    configure_key_frame_requests, configure_nack, configure_receiver_reference_time,
-    configure_rtcp_reports_with, configure_simulcast_extension_headers, configure_twcc,
-    configure_twcc_receiver_only,
+    CongestionFeedback, DefaultInterceptorOptions, register_default_interceptors_with_options,
+    register_default_interceptors_without_congestion_control,
 };
 use rtci::peer_connection::configuration::media_engine::{
     MIME_TYPE_OPUS, MIME_TYPE_RTX, MIME_TYPE_VP8, MIME_TYPE_VP9, MediaEngine, RTCPacketTime,
@@ -82,6 +81,7 @@ use rtci::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndicatio
 use rtci::rtp::codec::dependency_descriptor::DEPENDENCY_DESCRIPTOR_URI;
 use rtci::rtp::codec::sframe::{SFramePayloadOrigin, SFramePayloader, SFrameReassembler};
 use rtci::rtp::packetizer::Packetizer;
+use rtci::rtp_transceiver::rtp_sender::RTCRtpHeaderExtensionEncryption;
 use rtci::rtp_transceiver::rtp_sender::{
     RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters,
     RTCRtpEncodingParameters, RTCRtpHeaderExtensionCapability, RTCRtpRtxParameters, RtpCodecKind,
@@ -304,6 +304,13 @@ const RTP_OUTBOUND_MTU: usize = 1200;
 const OPUS_MAX_PTIME_MS: u32 = 120;
 /// How often the congestion controller's estimate is read.
 const ESTIMATE_INTERVAL: Duration = Duration::from_millis(100);
+/// Maximum time a media packet may wait in the pacer queue before being dropped
+/// (`PacerQueueOverflow::Drop`), preventing multi-second latency build-up.
+const PACER_MAX_QUEUE_TIME: Duration = Duration::from_millis(400);
+/// Maximum queued outbound video frames waiting for the connection driver (drop-oldest).
+const OUTBOUND_VIDEO_QUEUE_CAPACITY: usize = 4;
+/// Maximum queued outbound audio frames waiting for the connection driver (drop-oldest).
+const OUTBOUND_AUDIO_QUEUE_CAPACITY: usize = 16;
 /// The peer's keyframe requests (PLI, FIR) reach the encoder at most this often: a keyframe
 /// is several times the size of other frames, and a sender reacting to them has to consider
 /// congestion control (RFC 4585 section 6.3.1.1, RFC 5104 sections 4.3.1.2 and 5). A
@@ -644,11 +651,6 @@ enum Command {
         ssrc: u32,
         oldest_useful: Option<u16>,
     },
-    SendFrame {
-        kind: MediaKind,
-        data: bytes::Bytes,
-        samples: u32,
-    },
     Stats(oneshot::Sender<(RTCStatsReport, u64)>),
     OpenDataChannel {
         label: String,
@@ -728,10 +730,93 @@ impl DataSender {
     }
 }
 
+struct QueuedFrame {
+    kind: MediaKind,
+    data: bytes::Bytes,
+    samples: u32,
+}
+
+#[derive(Default)]
+struct MediaQueueInner {
+    audio: VecDeque<QueuedFrame>,
+    video: VecDeque<QueuedFrame>,
+    closed: bool,
+}
+
+/// Bounded per-kind outbound media queue with drop-oldest (latest-frame) semantics so capture
+/// and encoder threads never grow multi-second queues when the driver or network slows down.
+#[derive(Clone, Default)]
+struct MediaQueue {
+    inner: Arc<Mutex<MediaQueueInner>>,
+    notify: Arc<tokio::sync::Notify>,
+    dropped_video: Arc<AtomicU64>,
+    dropped_audio: Arc<AtomicU64>,
+}
+
+impl MediaQueue {
+    fn push(&self, kind: MediaKind, data: bytes::Bytes, samples: u32) -> Result<(), RtcError> {
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.closed {
+                return Err(RtcError::Stopped);
+            }
+            let (queue, cap, counter) = match kind {
+                MediaKind::Audio => (
+                    &mut inner.audio,
+                    OUTBOUND_AUDIO_QUEUE_CAPACITY,
+                    &self.dropped_audio,
+                ),
+                MediaKind::Video => (
+                    &mut inner.video,
+                    OUTBOUND_VIDEO_QUEUE_CAPACITY,
+                    &self.dropped_video,
+                ),
+            };
+            while queue.len() >= cap {
+                queue.pop_front();
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+            queue.push_back(QueuedFrame {
+                kind,
+                data,
+                samples,
+            });
+        }
+        self.notify.notify_one();
+        Ok(())
+    }
+
+    fn pop(&self) -> Option<QueuedFrame> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.audio.pop_front().or_else(|| inner.video.pop_front())
+    }
+
+    fn has_pending(&self) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        !inner.audio.is_empty() || !inner.video.is_empty()
+    }
+
+    fn close(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.closed = true;
+        inner.audio.clear();
+        inner.video.clear();
+    }
+
+    async fn notified(&self) {
+        let notified = self.notify.notified();
+        if self.has_pending() {
+            return;
+        }
+        notified.await;
+    }
+}
+
 /// A cloneable handle that only sends media frames (for capture / encode threads).
 #[derive(Clone)]
 pub struct FrameSender {
     commands: mpsc::UnboundedSender<Command>,
+    media: MediaQueue,
 }
 
 impl FrameSender {
@@ -742,13 +827,7 @@ impl FrameSender {
         data: impl Into<bytes::Bytes>,
         samples: u32,
     ) -> Result<(), RtcError> {
-        self.commands
-            .send(Command::SendFrame {
-                kind,
-                data: data.into(),
-                samples,
-            })
-            .map_err(|_| RtcError::Stopped)
+        self.media.push(kind, data.into(), samples)
     }
 
     /// Ask the sender of every remote video track for a keyframe (RTCP PLI), e.g. when the
@@ -773,6 +852,7 @@ impl FrameSender {
 /// The application's end of a connection.
 pub struct RtcHandle {
     commands: mpsc::UnboundedSender<Command>,
+    media: MediaQueue,
     /// In a mutex only so that the handle is `Sync` (shared in an `Arc` across tasks).
     task: std::sync::Mutex<Box<dyn rtci_stream_driver::runtime::JoinHandle>>,
     /// Shared RCP-013 SFrame cipher handle so MLS epoch rotations update keys in place.
@@ -927,11 +1007,7 @@ impl RtcHandle {
         data: impl Into<bytes::Bytes>,
         samples: u32,
     ) -> Result<(), RtcError> {
-        self.send(Command::SendFrame {
-            kind,
-            data: data.into(),
-            samples,
-        })
+        self.media.push(kind, data.into(), samples)
     }
 
     /// Open one more data channel (reliable, ordered) on a connection whose first channel
@@ -959,6 +1035,7 @@ impl RtcHandle {
     pub fn frame_sender(&self) -> FrameSender {
         FrameSender {
             commands: self.commands.clone(),
+            media: self.media.clone(),
         }
     }
 
@@ -1059,12 +1136,14 @@ pub async fn spawn(config: RtcConfig) -> Result<(RtcHandle, mpsc::Receiver<RtcEv
     };
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let media = MediaQueue::default();
     let (ev_tx, ev_rx) = mpsc::channel(config.event_capacity.max(16));
     let sframe_handle = config.sframe.clone();
     let sframe_rejected = Arc::new(AtomicU64::new(0));
     let driver = Driver {
         driver,
         runtime: runtime.clone(),
+        media: media.clone(),
         gather_timeout,
         describing: None,
         events: ev_tx,
@@ -1113,6 +1192,7 @@ pub async fn spawn(config: RtcConfig) -> Result<(RtcHandle, mpsc::Receiver<RtcEv
     Ok((
         RtcHandle {
             commands: cmd_tx,
+            media,
             task: std::sync::Mutex::new(task),
             sframe: sframe_handle,
             sframe_rejected,
@@ -1158,7 +1238,31 @@ struct Built {
     senders: Senders,
     codecs: Codecs,
     /// The congestion controller's estimate, when it runs.
-    estimate: Option<GccHandle>,
+    estimate: Option<CongestionControlHandle>,
+}
+
+/// Build Chrome-aligned GCC + pacer interceptor options while preserving Safari-compatible SDP
+/// (no forced RED/ULPFEC or FlexFEC) and cleartext RFC 6464 audio levels for zero-plaintext SFU.
+fn chrome_gcc_interceptor_options(cc: CongestionConfig) -> DefaultInterceptorOptions {
+    let min_bps = f64::from(cc.min_bps);
+    let max_bps = f64::from(cc.max_bps.max(cc.min_bps));
+    let start_bps = f64::from(cc.initial_bps());
+    let mut options = DefaultInterceptorOptions::default();
+    options.congestion_feedback = CongestionFeedback::Twcc;
+    options.gcc_delay_estimator = DelayEstimator::Trendline;
+    options.gcc_loss_based_estimator = LossBasedEstimator::LossBasedBweV2;
+    options.gcc_one_decrease_per_round_trip = true;
+    options.recovery_probing = true;
+    options.pacer_queue_overflow = PacerQueueOverflow::Drop;
+    options.pacer_audio_in_share = false;
+    options.video_red_ulpfec = false;
+    options.video_flexfec = false;
+    options.audio_level_encryption = RTCRtpHeaderExtensionEncryption::Clear;
+    options.key_frame_request_min_interval = Some(KEYFRAME_REQUEST_INTERVAL);
+    options.congestion_min_bitrate = min_bps;
+    options.congestion_max_bitrate = max_bps;
+    options.congestion_start_bitrate = start_bps;
+    options
 }
 
 fn local_track(kind: MediaKind, codec: &RTCRtpCodec) -> MediaStreamTrack {
@@ -1338,35 +1442,48 @@ fn build_peer_connection(config: &RtcConfig) -> Result<Built, RtcError> {
         ptime: None,
         maxptime: Some(OPUS_MAX_PTIME_MS),
     });
-    // The engine's default set (`register_default_interceptors`), spelled out so that the
-    // transport-wide feedback half can be the receiver alone or, with congestion control,
-    // both halves under the congestion controller.
-    let registry = configure_nack(Registry::new(), &mut media_engine);
-    configure_simulcast_extension_headers(&mut media_engine)?;
-    // `configure_rtcp_reports`: `T_rr_interval` zero (RFC 4585 section 4.2's default).
-    let rtcp_session = RtcpSessionBuilder::new().with_t_rr_interval(Duration::ZERO);
-    let registry = configure_rtcp_reports_with(registry, rtcp_session);
-    configure_receiver_reference_time(&mut media_engine);
-    let registry = configure_key_frame_requests(registry);
-    let mut estimate = None;
-    let registry = match config.congestion {
+    // Standard interceptor pipeline with Chrome-aligned GCC (Trendline + LossBasedBweV2 +
+    // one-decrease-per-RTT + recovery probing) and a bounded 400 ms Drop pacer, without
+    // forcing RED/ULPFEC so SDP stays Safari-compatible.
+    let (registry, estimate) = match config.congestion {
         Some(cc) => {
-            // The fork's TWCC-driven GCC (trendline filter and AIMD): it numbers nothing and
-            // paces nothing, it reads the transport-wide feedback and publishes an estimate.
-            let (gcc, handle) = GccInterceptorBuilder::new();
-            estimate = Some(handle);
-            configure_twcc(registry, &mut media_engine)?.with(
-                Slot::CongestionControl,
-                // Around a pass-through: a `NoopInterceptor` there would end the inbound
-                // RTCP of every slot after this one.
-                PassThroughInterceptor::new().with(
-                    gcc.with_min_bitrate(cc.min_bps)
-                        .with_max_bitrate(cc.max_bps)
-                        .build(),
-                ),
-            )
+            let options = chrome_gcc_interceptor_options(cc);
+            let (registry, handles) = register_default_interceptors_with_options(
+                Registry::new(),
+                &mut media_engine,
+                &options,
+            )?;
+            let initial_target = options.congestion_start_bitrate;
+            let pacer_immediate_release = options.pacer_immediate_release;
+            let pacer_queue_overflow = options.pacer_queue_overflow;
+            let pacer_backlog = options.pacer_backlog;
+            let pacer_audio_in_share = options.pacer_audio_in_share;
+            let registry = registry.with_per_rtp_session_lazy(Slot::Pacer, true, move || {
+                PerRtpSession::lazy(move || {
+                    PacerBuilder::new()
+                        .with_target_bitrate(initial_target)
+                        .with_queue_time_limit(Some(PACER_MAX_QUEUE_TIME))
+                        .with_queue_overflow(pacer_queue_overflow)
+                        .with_backlog(pacer_backlog)
+                        .with_immediate_release(pacer_immediate_release)
+                        .with_audio_in_share(pacer_audio_in_share)
+                        .build()
+                })
+                .with_idle_until_called(true)
+            });
+            (registry, Some(handles.congestion_control))
         }
-        None => configure_twcc_receiver_only(registry, &mut media_engine)?,
+        None => {
+            let registry = register_default_interceptors_without_congestion_control(
+                Registry::new(),
+                &mut media_engine,
+            )?;
+            media_engine.set_header_extension_encryption(
+                AUDIO_LEVEL_URI,
+                RTCRtpHeaderExtensionEncryption::Clear,
+            )?;
+            (registry, None)
+        }
     };
 
     let relay_only = config.ice_policy == IcePolicy::Relay;
@@ -1569,6 +1686,7 @@ struct Driver {
     /// The peer connection and its sockets.
     driver: PeerDriver,
     runtime: Arc<dyn Runtime>,
+    media: MediaQueue,
     /// How long a description waits for the engine's STUN and TURN gathering.
     gather_timeout: Duration,
     /// Our description, waiting for its gathering.
@@ -1600,7 +1718,7 @@ struct Driver {
     /// Whether our tracks are negotiated to send, as last reported.
     local_sending: BTreeMap<MediaKind, bool>,
     congestion: Option<CongestionConfig>,
-    estimate: Option<GccHandle>,
+    estimate: Option<CongestionControlHandle>,
     /// The last estimate reported.
     last_target: Option<u32>,
     next_estimate: Option<Instant>,
@@ -1634,6 +1752,7 @@ const CLOSE_SERVE_LIMIT: Duration = Duration::from_secs(2);
 /// Why the loop woke.
 enum Wake {
     Command(Option<Command>),
+    Media,
     Stepped(Result<(), rtci::Error>),
 }
 
@@ -1648,6 +1767,7 @@ impl Driver {
             .await
             .err()
             .map(|e| e.to_string());
+        self.media.close();
         // Closes the connection, sends its goodbye and lets the engine's TURN allocations go
         // before the sockets close.
         if let Err(err) = self.driver.shutdown(CLOSE_SERVE_LIMIT).await {
@@ -1700,6 +1820,7 @@ impl Driver {
                 self.emit(RtcEvent::Quality(quality)).await;
                 continue;
             }
+            self.drain_outbound_media();
             // The driver wakes for the engine's own timers; the loop's are these.
             let deadline = [
                 self.describing.as_ref().map(|d| d.deadline),
@@ -1718,12 +1839,25 @@ impl Driver {
             let wake = tokio::select! {
                 biased;
                 command = commands.recv() => Wake::Command(command),
+                _ = self.media.notified() => Wake::Media,
                 stepped = self.driver.step(wait) => Wake::Stepped(stepped),
             };
             match wake {
                 Wake::Command(None | Some(Command::Close)) => return Ok(()),
                 Wake::Command(Some(command)) => self.handle_command(command).await?,
+                Wake::Media => self.drain_outbound_media(),
                 Wake::Stepped(stepped) => stepped?,
+            }
+        }
+    }
+
+    fn drain_outbound_media(&mut self) {
+        let now = self.now();
+        while let Some(frame) = self.media.pop() {
+            if self.ever_connected
+                && let Err(err) = self.send_frame(now, frame.kind, &frame.data, frame.samples)
+            {
+                tracing::debug!(kind = ?frame.kind, %err, "frame not sent");
             }
         }
     }
@@ -1889,6 +2023,31 @@ impl Driver {
                     RTCDataChannelEvent::OnBufferedAmountLow(id),
                 ) => {
                     self.emit(RtcEvent::DataChannelBufferedLow { id }).await;
+                }
+                RTCPeerConnectionEvent::OnPacerDiscard {
+                    sender,
+                    rid,
+                    frames,
+                    packets,
+                    octets,
+                    target_bitrate,
+                } => {
+                    tracing::debug!(
+                        ?sender,
+                        ?rid,
+                        frames,
+                        packets,
+                        octets,
+                        target_bitrate,
+                        "pacer discarded media; scheduling recovery keyframe"
+                    );
+                    let now = self.now();
+                    if self.senders.contains_key(&MediaKind::Video)
+                        && keyframe_request_due(self.last_keyframe_request, now)
+                    {
+                        self.last_keyframe_request = Some(now);
+                        self.emit(RtcEvent::KeyframeRequested).await;
+                    }
                 }
                 // The engine's TURN client (`RelayGathering::Engine`).
                 RTCPeerConnectionEvent::OnTurnAllocationReleased { url, .. } => {
@@ -2152,17 +2311,6 @@ impl Driver {
                     if let Some(mut receiver) = self.driver.pc_mut().rtp_receiver(receiver_id) {
                         receiver.set_nack_horizon(now, ssrc, oldest_useful)?;
                     }
-                }
-            }
-            Command::SendFrame {
-                kind,
-                data,
-                samples,
-            } => {
-                if self.ever_connected
-                    && let Err(err) = self.send_frame(now, kind, &data, samples)
-                {
-                    tracing::debug!(?kind, %err, "frame not sent");
                 }
             }
             Command::Stats(reply) => {
@@ -2651,10 +2799,13 @@ impl Driver {
         let Some(packetizer) = local.packetizer.as_mut() else {
             return Ok(());
         };
-        for packet in packetizer
-            .packetize(now, payload_to_packetize, samples)
-            .map_err(rtci::Error::from)?
-        {
+        for packet in packetize_media_frame(
+            packetizer.as_mut(),
+            kind,
+            now,
+            payload_to_packetize,
+            samples,
+        )? {
             sender.write_rtp(now, packet)?;
         }
         Ok(())
@@ -2665,13 +2816,17 @@ impl Driver {
     /// Read the congestion controller's estimate and report it when it moved.
     async fn report_estimate(&mut self, now: Instant) {
         self.next_estimate = Some(now + ESTIMATE_INTERVAL);
-        let Some(bps) = self
+        let Some(raw_bps) = self
             .estimate
             .as_ref()
-            .and_then(GccHandle::target_bitrate_bps)
+            .map(CongestionControlHandle::target_bitrate)
         else {
             return;
         };
+        if !raw_bps.is_finite() || raw_bps <= 0.0 {
+            return;
+        }
+        let bps = raw_bps.round().clamp(0.0, f64::from(u32::MAX)) as u32;
         if self.last_target != Some(bps) {
             self.last_target = Some(bps);
             self.emit(RtcEvent::TargetBitrate { bps }).await;
@@ -2974,6 +3129,36 @@ pub fn candidate_addresses(sdp: &str, typ: &str) -> Vec<SocketAddr> {
         .collect()
 }
 
+/// Packetize one media frame without off-by-one RTP timestamp shift.
+///
+/// For video, `samples` carries the elapsed 90 kHz ticks *before* this frame (e.g. variable
+/// camera frame intervals or 1 s black frames), so advancing via `skip_samples(samples)` before
+/// `packetize(now, payload, 0)` stamps this frame at its exact capture time instead of delaying
+/// the delta by one frame. For audio, `samples` is the fixed frame duration (e.g. 960 for 20 ms
+/// Opus) and we call `packetize(now, payload, samples)` directly so RFC 7587's
+/// `MarkerRule::FirstPacketOfTalkspurt` is not re-triggered on every packet.
+fn packetize_media_frame(
+    packetizer: &mut dyn Packetizer,
+    kind: MediaKind,
+    now: Instant,
+    payload: &bytes::Bytes,
+    samples: u32,
+) -> Result<Vec<rtci::rtp::Packet>, rtci::Error> {
+    match kind {
+        MediaKind::Video => {
+            if samples > 0 {
+                packetizer.skip_samples(samples);
+            }
+            packetizer
+                .packetize(now, payload, 0)
+                .map_err(rtci::Error::from)
+        }
+        MediaKind::Audio => packetizer
+            .packetize(now, payload, samples)
+            .map_err(rtci::Error::from),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3144,5 +3329,121 @@ mod tests {
         assert_eq!(stun_host_port("turn:example.org:3478"), None);
         assert_eq!(stun_host_port("stuns:example.org:5349"), None);
         assert_eq!(stun_host_port("stun:"), None);
+    }
+
+    #[test]
+    fn video_packetize_applies_elapsed_samples_before_current_frame_without_shift() {
+        let now = Instant::now();
+        let mut packetizer = rtci::rtp::packetizer::new_packetizer(
+            now,
+            RTP_OUTBOUND_MTU,
+            96,
+            0x1122_3344,
+            Box::new(rtci::rtp::codec::vp8::Vp8Payloader::default()),
+            Box::new(rtci::rtp::sequence::new_fixed_sequencer(1)),
+            90_000,
+        );
+        let frame = Bytes::from_static(&[0x10; 64]);
+
+        // Frame 0 (start, 0 elapsed ticks).
+        let p0 = packetize_media_frame(&mut packetizer, MediaKind::Video, now, &frame, 0)
+            .expect("frame 0");
+        // Frame 1 arrives 1 second later (90_000 ticks) — must carry +90_000 immediately, not shifted!
+        let p1 = packetize_media_frame(&mut packetizer, MediaKind::Video, now, &frame, 90_000)
+            .expect("frame 1");
+        // Frame 2 arrives 33.3 ms later (3_000 ticks) — must carry +3_000 immediately, not +90_000!
+        let p2 = packetize_media_frame(&mut packetizer, MediaKind::Video, now, &frame, 3_000)
+            .expect("frame 2");
+        // Frame 3 arrives 500 ms later (45_000 ticks).
+        let p3 = packetize_media_frame(&mut packetizer, MediaKind::Video, now, &frame, 45_000)
+            .expect("frame 3");
+
+        let ts0 = p0[0].header.timestamp;
+        let ts1 = p1[0].header.timestamp;
+        let ts2 = p2[0].header.timestamp;
+        let ts3 = p3[0].header.timestamp;
+
+        assert_eq!(ts1.wrapping_sub(ts0), 90_000);
+        assert_eq!(ts2.wrapping_sub(ts1), 3_000);
+        assert_eq!(ts3.wrapping_sub(ts2), 45_000);
+        assert_eq!(ts3.wrapping_sub(ts0), 90_000 + 3_000 + 45_000);
+        assert!(p0.last().unwrap().header.marker);
+        assert!(p1.last().unwrap().header.marker);
+    }
+
+    #[test]
+    fn audio_packetize_advances_timestamps_and_preserves_talkspurt_marker() {
+        let now = Instant::now();
+        let mut packetizer = rtci::rtp::packetizer::new_packetizer(
+            now,
+            RTP_OUTBOUND_MTU,
+            111,
+            0x5566_7788,
+            Box::new(rtci::rtp::codec::opus::OpusPayloader),
+            Box::new(rtci::rtp::sequence::new_fixed_sequencer(1)),
+            48_000,
+        );
+        let pkt = Bytes::from_static(&[0xf8; 32]);
+        let p0 = packetize_media_frame(&mut packetizer, MediaKind::Audio, now, &pkt, 960).unwrap();
+        let p1 = packetize_media_frame(&mut packetizer, MediaKind::Audio, now, &pkt, 960).unwrap();
+        let p2 = packetize_media_frame(&mut packetizer, MediaKind::Audio, now, &pkt, 960).unwrap();
+
+        assert_eq!(
+            p1[0].header.timestamp.wrapping_sub(p0[0].header.timestamp),
+            960
+        );
+        assert_eq!(
+            p2[0].header.timestamp.wrapping_sub(p1[0].header.timestamp),
+            960
+        );
+        // Continuous Opus packets must not set the RFC 7587 talkspurt marker bit on every frame.
+        assert!(!p0[0].header.marker);
+        assert!(!p1[0].header.marker);
+        assert!(!p2[0].header.marker);
+    }
+
+    #[test]
+    fn chrome_gcc_options_configure_trendline_bwev2_drop_pacer_and_safari_sdp() {
+        let cc = CongestionConfig {
+            min_bps: 120_000,
+            max_bps: 3_000_000,
+        };
+        let opts = chrome_gcc_interceptor_options(cc);
+        assert_eq!(opts.gcc_delay_estimator, DelayEstimator::Trendline);
+        assert_eq!(
+            opts.gcc_loss_based_estimator,
+            LossBasedEstimator::LossBasedBweV2
+        );
+        assert!(opts.gcc_one_decrease_per_round_trip);
+        assert!(opts.recovery_probing);
+        assert_eq!(opts.pacer_queue_overflow, PacerQueueOverflow::Drop);
+        assert!(!opts.pacer_audio_in_share);
+        assert!(!opts.video_red_ulpfec);
+        assert!(!opts.video_flexfec);
+        assert_eq!(
+            opts.audio_level_encryption,
+            RTCRtpHeaderExtensionEncryption::Clear
+        );
+        assert_eq!(opts.congestion_min_bitrate, 120_000.0);
+        assert_eq!(opts.congestion_max_bitrate, 3_000_000.0);
+        assert_eq!(opts.congestion_start_bitrate, 300_000.0);
+    }
+
+    #[test]
+    fn media_queue_drops_oldest_video_frames_to_keep_latency_bounded() {
+        let q = MediaQueue::default();
+        for i in 0u8..10 {
+            q.push(MediaKind::Video, Bytes::from(vec![i]), 3000)
+                .unwrap();
+        }
+        assert_eq!(
+            q.dropped_video.load(Ordering::Relaxed),
+            (10 - OUTBOUND_VIDEO_QUEUE_CAPACITY) as u64
+        );
+        let mut popped = Vec::new();
+        while let Some(f) = q.pop() {
+            popped.push(f.data[0]);
+        }
+        assert_eq!(popped, vec![6, 7, 8, 9]);
     }
 }

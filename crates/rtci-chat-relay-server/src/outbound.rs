@@ -10,7 +10,7 @@
 //! data.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub use axum::extract::ws::{CloseFrame, Message};
 use tokio::sync::mpsc::error::TrySendError;
@@ -22,6 +22,9 @@ pub const OUTBOUND_QUEUE_FRAMES: usize = 256;
 pub const OUTBOUND_CONTROL_FRAMES: usize = 4;
 /// Consecutive dropped frames after which the socket is closed.
 pub const OUTBOUND_DROPS_BEFORE_CLOSE: u32 = 32;
+/// Minimum free queue slots reserved for keyframes and control/signaling frames before
+/// non-keyframe SFU delta packets are shed gracefully.
+pub const MEDIA_DELTA_MIN_HEADROOM: usize = OUTBOUND_QUEUE_FRAMES / 4;
 
 /// Why a frame was not queued.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +41,7 @@ pub struct Outbound {
     data: mpsc::Sender<Message>,
     control: mpsc::Sender<Message>,
     consecutive_drops: Arc<AtomicU32>,
+    media_drops: Arc<AtomicU64>,
     overflowed: Arc<Notify>,
 }
 
@@ -57,6 +61,7 @@ impl Outbound {
                 data: data_tx,
                 control: control_tx,
                 consecutive_drops: Arc::new(AtomicU32::new(0)),
+                media_drops: Arc::new(AtomicU64::new(0)),
                 overflowed: Arc::new(Notify::new()),
             },
             OutboundRx {
@@ -83,6 +88,43 @@ impl Outbound {
             }
             Err(TrySendError::Closed(_)) => Err(SendError::Closed),
         }
+    }
+
+    /// Queue an SFU media frame without closing slow viewers on backpressure (no WS-1008 kick).
+    ///
+    /// Non-keyframe delta packets are shed early once free capacity drops below
+    /// [`MEDIA_DELTA_MIN_HEADROOM`], preserving queue headroom for keyframes and signaling frames.
+    /// Callers observing [`SendError::Dropped`] should down-switch the subscriber's simulcast/SVC
+    /// layer via `update_subscriber_bwe`.
+    pub fn send_media(&self, msg: Message, is_keyframe: bool) -> Result<(), SendError> {
+        if self.data.is_closed() {
+            return Err(SendError::Closed);
+        }
+        if !is_keyframe && self.data.capacity() < MEDIA_DELTA_MIN_HEADROOM {
+            self.media_drops.fetch_add(1, Ordering::Relaxed);
+            return Err(SendError::Dropped);
+        }
+        match self.data.try_send(msg) {
+            Ok(()) => {
+                self.consecutive_drops.store(0, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(TrySendError::Full(_)) => {
+                self.media_drops.fetch_add(1, Ordering::Relaxed);
+                Err(SendError::Dropped)
+            }
+            Err(TrySendError::Closed(_)) => Err(SendError::Closed),
+        }
+    }
+
+    /// Total SFU media frames shed gracefully under viewer backpressure.
+    pub fn media_drops(&self) -> u64 {
+        self.media_drops.load(Ordering::Relaxed)
+    }
+
+    /// Approximate number of data frames currently queued for this socket.
+    pub fn queue_depth(&self) -> usize {
+        OUTBOUND_QUEUE_FRAMES.saturating_sub(self.data.capacity())
     }
 
     /// Queue a control frame (close, error): never behind data.
@@ -195,6 +237,34 @@ mod tests {
         let (tx, rx) = Outbound::channel();
         drop(rx);
         assert_eq!(tx.send(text(0)), Err(SendError::Closed));
+        assert_eq!(tx.send_media(text(0), true), Err(SendError::Closed));
         assert_eq!(tx.control(Message::Close(None)), Err(SendError::Closed));
+    }
+
+    #[tokio::test]
+    async fn slow_media_viewer_drops_deltas_without_triggering_1008_overflow() {
+        let (tx, _rx) = Outbound::channel();
+        // Fill queue past delta headroom threshold.
+        let fill_to = OUTBOUND_QUEUE_FRAMES - MEDIA_DELTA_MIN_HEADROOM + 1;
+        for i in 0..fill_to {
+            assert_eq!(tx.send_media(text(i), true), Ok(()));
+        }
+        // Shed many non-keyframe deltas — must NEVER trigger WS 1008 overflowed().
+        for i in 0..(OUTBOUND_DROPS_BEFORE_CLOSE * 4) {
+            assert_eq!(
+                tx.send_media(text(10_000 + i as usize), false),
+                Err(SendError::Dropped)
+            );
+        }
+        // Keyframes still fit in the reserved headroom!
+        assert_eq!(tx.send_media(text(99_999), true), Ok(()));
+        assert!(tx.media_drops() >= u64::from(OUTBOUND_DROPS_BEFORE_CLOSE * 4));
+        assert_eq!(tx.consecutive_drops(), 0);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), tx.overflowed())
+                .await
+                .is_err(),
+            "slow SFU viewer must NOT be kicked with WS 1008"
+        );
     }
 }

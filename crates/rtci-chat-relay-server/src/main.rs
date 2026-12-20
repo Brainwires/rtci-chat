@@ -28,11 +28,13 @@ use rtci_chat_relay_server::rate_limit::{
     RateLimiter, WS_CONN_RATE_WINDOW_SECS,
 };
 use rtci_chat_relay_server::sfu::{
-    SfuJoinRequest, SfuLayersRequest, SfuRosterRequest, SfuService, sfu_router,
+    SFU_BINARY_RTP_MAGIC, SfuForwardResult, SfuJoinRequest, SfuLayersRequest, SfuRosterRequest,
+    SfuService, decode_binary_sfu_rtp, encode_binary_sfu_rtp, sfu_router,
 };
 use rtci_chat_relay_server::storage::{RelayMessageStore, SealedMailboxStore, StoreOutcome};
 use rtci_chat_relay_server::telemetry::{ClientStats, TelemetryBatch, handle_telemetry};
 use rtci_chat_relay_server::ws_conn::WsConnection;
+use rtci_chat_sfu::ParticipantRole;
 
 use axum::{
     Json, Router,
@@ -83,10 +85,112 @@ impl Socket {
     fn send_text(&self, text: &str) {
         let _ = self.tx.send(Message::Text(text.to_owned().into()));
     }
+
+    /// Queue an SFU media frame gracefully (no WS close 1008 on slow viewer backpressure).
+    fn send_media(&self, msg: Message, is_keyframe: bool) -> Result<(), SendError> {
+        self.tx.send_media(msg, is_keyframe)
+    }
 }
 
 /// The registered sockets, per PeerId and device (RCP-014 §8.1).
 type PeerMap = Arc<Mutex<Registry<Socket>>>;
+/// O(1) concurrent socket index keyed by unique `conn_id` for zero-scan SFU media fanout.
+type ConnMap = Arc<std::sync::RwLock<HashMap<u64, Socket>>>;
+
+/// Deliver forwarded SFU RTP packets, room-coalesced PLIs, and active-speaker events using O(1)
+/// `ConnMap` lookups and graceful slow-viewer layer down-switching (never WS-1008 disconnect).
+#[allow(clippy::too_many_arguments)]
+fn deliver_sfu_forward(
+    sfu: &SfuService,
+    conns: &ConnMap,
+    room_id: [u8; 32],
+    room_id_hex: &str,
+    track_id: &str,
+    rid: &str,
+    keyframe_start: bool,
+    fwd: SfuForwardResult,
+) {
+    let mut backpressured: Vec<String> = Vec::new();
+    {
+        let map = conns.read().unwrap_or_else(|e| e.into_inner());
+        for target in fwd.forwarded {
+            let Some(conn_id) = target.conn_id else {
+                continue;
+            };
+            let Some(sock) = map.get(&conn_id) else {
+                continue;
+            };
+            let msg = if target.binary_rtp {
+                match encode_binary_sfu_rtp(
+                    &room_id,
+                    track_id,
+                    rid,
+                    keyframe_start,
+                    &target.rtp_bytes,
+                ) {
+                    Ok(bin) => Message::Binary(bin.into()),
+                    Err(_) => continue,
+                }
+            } else {
+                let json = OutgoingMessage {
+                    msg_type: "sfu_rtp".into(),
+                    room_id: Some(room_id_hex.to_owned()),
+                    track_id: Some(track_id.to_owned()),
+                    participant_id: Some(target.subscriber_id.clone()),
+                    payload: Some(base64::Engine::encode(
+                        &base64::engine::general_purpose::STANDARD,
+                        &target.rtp_bytes,
+                    )),
+                    ..Default::default()
+                }
+                .to_json();
+                Message::Text(json.into())
+            };
+            if sock.send_media(msg, keyframe_start) == Err(SendError::Dropped) {
+                backpressured.push(target.subscriber_id);
+            }
+        }
+        for pli in fwd.keyframe_requests {
+            let Some(conn_id) = pli.conn_id else {
+                continue;
+            };
+            if let Some(sock) = map.get(&conn_id) {
+                let pli_msg = OutgoingMessage {
+                    msg_type: "sfu_pli".into(),
+                    room_id: Some(room_id_hex.to_owned()),
+                    track_id: Some(pli.track_id),
+                    rid: if pli.rid.is_empty() {
+                        None
+                    } else {
+                        Some(pli.rid)
+                    },
+                    participant_id: Some(pli.publisher_id),
+                    ..Default::default()
+                }
+                .to_json();
+                sock.send_text(&pli_msg);
+            }
+        }
+        if let Some(speaker) = fwd.dominant_speaker {
+            let spk_msg = OutgoingMessage {
+                msg_type: "sfu_speaker".into(),
+                room_id: Some(room_id_hex.to_owned()),
+                speaker: Some(speaker),
+                ..Default::default()
+            }
+            .to_json();
+            for (_, conn_id) in fwd.room_conns {
+                if let Some(sock) = map.get(&conn_id) {
+                    sock.send_text(&spk_msg);
+                }
+            }
+        }
+    }
+    // Trigger simulcast/SVC layer down-switch for any backpressured slow viewer.
+    for sub_id in backpressured {
+        let _ = sfu.on_subscriber_backpressure(room_id, &sub_id);
+    }
+}
 
 /// Connection numbers, one per client socket.
 static NEXT_CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1537,6 +1641,7 @@ async fn main() {
     }
 
     let peers: PeerMap = Arc::new(Mutex::new(Registry::new()));
+    let conn_map: ConnMap = Arc::new(std::sync::RwLock::new(HashMap::new()));
     // Revoked devices (RCP-014 §8.4), in both profiles.
     let revocations = Arc::new(Mutex::new(RevocationStore::with_limits(
         rtci_chat_relay_server::devices::MAX_REVOCATIONS_PER_PEER,
@@ -1863,8 +1968,8 @@ async fn main() {
         });
         Some(shared)
     };
-    let sfu_service: Option<Arc<Mutex<SfuService>>> = if policy.sfu_enabled {
-        Some(Arc::new(Mutex::new(SfuService::new())))
+    let sfu_service: Option<Arc<SfuService>> = if policy.sfu_enabled {
+        Some(Arc::new(SfuService::new()))
     } else {
         None
     };
@@ -1872,6 +1977,7 @@ async fn main() {
         shutdown: shutdown_rx,
         policy: policy.clone(),
         peers: peers.clone(),
+        conn_map: conn_map.clone(),
         store: store.clone(),
         stats: stats.clone(),
         peer_manager: peer_manager.clone(),
@@ -2661,6 +2767,8 @@ struct WsCtx {
     shutdown: tokio::sync::watch::Receiver<bool>,
     policy: Arc<RelayPolicy>,
     peers: PeerMap,
+    /// O(1) concurrent socket lookup by `conn_id` for SFU fanout.
+    conn_map: ConnMap,
     /// Store-and-forward mailbox. `None` on a signaling-only relay: no user
     /// payload is ever held.
     store: Option<Arc<Mutex<RelayMessageStore>>>,
@@ -2685,8 +2793,8 @@ struct WsCtx {
     mls_ds: Option<Arc<Mutex<MlsDeliveryService>>>,
     /// Hardened RCP-016 Sealed Sender Mailbox store. `None` on a signaling-only relay.
     sealed_mailbox: Option<Arc<Mutex<SealedMailboxStore>>>,
-    /// Opt-in RCP-013 zero-plaintext SFU service. `None` unless `--sfu` / `RELAY_SFU=1`.
-    sfu_service: Option<Arc<Mutex<SfuService>>>,
+    /// Opt-in RCP-013 zero-plaintext SFU service (sharded per-room locks). `None` unless `--sfu` / `RELAY_SFU=1`.
+    sfu_service: Option<Arc<SfuService>>,
 }
 
 fn mls_ds_error_response(err: MlsDsError) -> axum::response::Response {
@@ -3060,6 +3168,7 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
         mut shutdown,
         policy,
         peers,
+        conn_map,
         store,
         stats,
         peer_manager,
@@ -3209,7 +3318,7 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
             Budget::Limited => continue,
         }
 
-        // Handle binary frames (relay cells)
+        // Handle binary frames (SFU binary RTP or onion relay cells)
         if let Message::Binary(ref bin) = ws_msg {
             match policy.admit_binary(my_peer_id.is_some()) {
                 BinaryAdmission::Accept => {}
@@ -3223,6 +3332,41 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     close(CLOSE_UNSUPPORTED, "binary frames not accepted");
                     break;
                 }
+            }
+            if bin.len() >= SFU_BINARY_RTP_MAGIC.len() && &bin[..4] == SFU_BINARY_RTP_MAGIC {
+                let Some(ref sfu) = sfu_service else {
+                    send_error(&tx, "sfu_disabled", "SFU is disabled on this relay");
+                    continue;
+                };
+                match decode_binary_sfu_rtp(bin) {
+                    Ok(frame) => {
+                        sfu.mark_conn_binary_rtp(frame.room_id, me.conn);
+                        let room_id_hex = hex::encode(frame.room_id);
+                        match sfu.ingest_rtp_bytes(
+                            frame.room_id,
+                            frame.track_id,
+                            frame.rid,
+                            frame.keyframe_start,
+                            frame.rtp_bytes,
+                        ) {
+                            Ok(fwd) => {
+                                deliver_sfu_forward(
+                                    sfu,
+                                    &conn_map,
+                                    frame.room_id,
+                                    &room_id_hex,
+                                    frame.track_id,
+                                    frame.rid,
+                                    frame.keyframe_start,
+                                    fwd,
+                                );
+                            }
+                            Err(_) => send_error(&tx, "sfu_rtp_failed", "SFU RTP forward failed"),
+                        }
+                    }
+                    Err(_) => send_error(&tx, "invalid_sfu_frame", "malformed binary SFU RTP"),
+                }
+                continue;
             }
             if bin.len() == rtci_chat_relay::CELL_SIZE {
                 let mut buf = [0u8; rtci_chat_relay::CELL_SIZE];
@@ -3422,7 +3566,13 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     .await
                     .register(&peer_id, slot, me.conn, me.clone());
                 match registered {
-                    Ok(_) => {}
+                    Ok(replaced) => {
+                        let mut map = conn_map.write().unwrap_or_else(|e| e.into_inner());
+                        if let Some((old_conn, _)) = replaced {
+                            map.remove(&old_conn);
+                        }
+                        map.insert(me.conn, me.clone());
+                    }
                     Err(RegistryError::TooManyDevices) => {
                         send_error(
                             &tx,
@@ -4293,7 +4443,7 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     epoch,
                     members: incoming.members,
                 };
-                let res = sfu.lock().await.upsert_roster(room_id, req);
+                let res = sfu.upsert_roster(room_id, req);
                 match res {
                     Ok((resp, evicted_conns)) => {
                         send_json(
@@ -4307,22 +4457,18 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                             },
                         );
                         if !evicted_conns.is_empty() {
-                            let reg = peers.lock().await;
+                            let map = conn_map.read().unwrap_or_else(|e| e.into_inner());
                             for (pid, conn_id) in evicted_conns {
-                                let ev_msg = OutgoingMessage {
-                                    msg_type: "sfu_evicted".into(),
-                                    room_id: Some(resp.room_id.clone()),
-                                    participant_id: Some(pid),
-                                    epoch: Some(resp.epoch),
-                                    ..Default::default()
-                                }
-                                .to_json();
-                                for (_, sockets) in reg.accounts() {
-                                    for sock in sockets {
-                                        if sock.conn == conn_id {
-                                            sock.send_text(&ev_msg);
-                                        }
+                                if let Some(sock) = map.get(&conn_id) {
+                                    let ev_msg = OutgoingMessage {
+                                        msg_type: "sfu_evicted".into(),
+                                        room_id: Some(resp.room_id.clone()),
+                                        participant_id: Some(pid),
+                                        epoch: Some(resp.epoch),
+                                        ..Default::default()
                                     }
+                                    .to_json();
+                                    sock.send_text(&ev_msg);
                                 }
                             }
                         }
@@ -4352,12 +4498,10 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                 let req = SfuJoinRequest {
                     token_cbor_b64: token_b64,
                     tracks: incoming.tracks,
+                    role: incoming.role.unwrap_or(ParticipantRole::Presenter),
+                    binary_rtp: incoming.binary_rtp.unwrap_or(false),
                 };
-                match sfu
-                    .lock()
-                    .await
-                    .join(room_id, req, unix_now(), Some(me.conn))
-                {
+                match sfu.join(room_id, req, unix_now(), Some(me.conn)) {
                     Ok(resp) => {
                         send_json(
                             &tx,
@@ -4393,7 +4537,7 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     send_error(&tx, "invalid_sfu_frame", "invalid room_id");
                     continue;
                 };
-                sfu.lock().await.leave(room_id, &pid);
+                sfu.leave(room_id, &pid);
                 send_json(
                     &tx,
                     &OutgoingMessage {
@@ -4403,6 +4547,96 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                         ..Default::default()
                     },
                 );
+            }
+
+            "sfu_pause" | "sfu_resume" => {
+                let Some(ref sfu) = sfu_service else {
+                    send_error(&tx, "sfu_disabled", "SFU is disabled on this relay");
+                    continue;
+                };
+                let (Some(room_id_hex), Some(pid), Some(track_id)) =
+                    (incoming.room_id, incoming.participant_id, incoming.track_id)
+                else {
+                    send_error(
+                        &tx,
+                        "invalid_sfu_frame",
+                        "sfu_pause/sfu_resume requires room_id, participant_id, and track_id",
+                    );
+                    continue;
+                };
+                let Some(room_id) = parse_hex32(&room_id_hex) else {
+                    send_error(&tx, "invalid_sfu_frame", "invalid room_id");
+                    continue;
+                };
+                let paused = incoming.msg_type == "sfu_pause";
+                let res = if paused {
+                    sfu.pause_subscription(room_id, &pid, &track_id)
+                } else {
+                    sfu.resume_subscription(room_id, &pid, &track_id)
+                };
+                match res {
+                    Ok(_) => send_json(
+                        &tx,
+                        &OutgoingMessage {
+                            msg_type: if paused {
+                                "sfu_paused".into()
+                            } else {
+                                "sfu_resumed".into()
+                            },
+                            room_id: Some(room_id_hex),
+                            participant_id: Some(pid),
+                            track_id: Some(track_id),
+                            ..Default::default()
+                        },
+                    ),
+                    Err(_) => send_error(
+                        &tx,
+                        "sfu_subscription_failed",
+                        "SFU subscription update rejected",
+                    ),
+                }
+            }
+
+            "sfu_pli" => {
+                let Some(ref sfu) = sfu_service else {
+                    send_error(&tx, "sfu_disabled", "SFU is disabled on this relay");
+                    continue;
+                };
+                let (Some(room_id_hex), Some(track_id)) = (incoming.room_id, incoming.track_id)
+                else {
+                    send_error(
+                        &tx,
+                        "invalid_sfu_frame",
+                        "sfu_pli requires room_id and track_id",
+                    );
+                    continue;
+                };
+                let Some(room_id) = parse_hex32(&room_id_hex) else {
+                    send_error(&tx, "invalid_sfu_frame", "invalid room_id");
+                    continue;
+                };
+                let rid = incoming.rid.unwrap_or_default();
+                if let Ok(Some(pli)) = sfu.request_keyframe(room_id, &track_id, &rid)
+                    && let Some(conn_id) = pli.conn_id
+                {
+                    let map = conn_map.read().unwrap_or_else(|e| e.into_inner());
+                    if let Some(sock) = map.get(&conn_id) {
+                        let pli_msg = OutgoingMessage {
+                            msg_type: "sfu_pli".into(),
+                            room_id: Some(room_id_hex),
+                            track_id: Some(pli.track_id),
+                            rid: if pli.rid.is_empty() {
+                                None
+                            } else {
+                                Some(pli.rid)
+                            },
+                            participant_id: Some(pli.publisher_id),
+                            ..Default::default()
+                        }
+                        .to_json();
+                        sock.send_text(&pli_msg);
+                    }
+                }
             }
 
             "sfu_layers" => {
@@ -4424,7 +4658,7 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     subscriber_id: incoming.participant_id,
                     bwe_bps: incoming.bwe_bps,
                 };
-                match sfu.lock().await.update_layers(room_id, req) {
+                match sfu.update_layers(room_id, req) {
                     Ok(_) => {
                         send_json(
                             &tx,
@@ -4467,57 +4701,18 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                 };
                 let rid = incoming.rid.unwrap_or_default();
                 let kf = incoming.keyframe_start.unwrap_or(false);
-                let (fwd_res, room_conns) = {
-                    let mut guard = sfu.lock().await;
-                    let res = guard.ingest_rtp_bytes(room_id, &track_id, &rid, kf, &raw_rtp);
-                    let conns = guard.ws_connections_in_room(&room_id);
-                    (res, conns)
-                };
-                match fwd_res {
+                match sfu.ingest_rtp_bytes(room_id, &track_id, &rid, kf, &raw_rtp) {
                     Ok(fwd) => {
-                        let reg = peers.lock().await;
-                        for (sub_pid, conn_opt, rtp_bytes) in fwd.forwarded {
-                            let Some(conn_id) = conn_opt else {
-                                continue;
-                            };
-                            let msg = OutgoingMessage {
-                                msg_type: "sfu_rtp".into(),
-                                room_id: Some(room_id_hex.clone()),
-                                track_id: Some(track_id.clone()),
-                                participant_id: Some(sub_pid),
-                                payload: Some(base64::Engine::encode(
-                                    &base64::engine::general_purpose::STANDARD,
-                                    &rtp_bytes,
-                                )),
-                                ..Default::default()
-                            }
-                            .to_json();
-                            for (_, sockets) in reg.accounts() {
-                                for sock in sockets {
-                                    if sock.conn == conn_id {
-                                        sock.send_text(&msg);
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(speaker) = fwd.dominant_speaker {
-                            let spk_msg = OutgoingMessage {
-                                msg_type: "sfu_speaker".into(),
-                                room_id: Some(room_id_hex),
-                                speaker: Some(speaker),
-                                ..Default::default()
-                            }
-                            .to_json();
-                            for (_, conn_id) in room_conns {
-                                for (_, sockets) in reg.accounts() {
-                                    for sock in sockets {
-                                        if sock.conn == conn_id {
-                                            sock.send_text(&spk_msg);
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        deliver_sfu_forward(
+                            sfu,
+                            &conn_map,
+                            room_id,
+                            &room_id_hex,
+                            &track_id,
+                            &rid,
+                            kf,
+                            fwd,
+                        );
                     }
                     Err(_) => send_error(&tx, "sfu_rtp_failed", "SFU RTP forward failed"),
                 }
@@ -4572,8 +4767,12 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
         ds.lock().await.unsubscribe_conn(me.conn);
     }
     if let Some(ref sfu) = sfu_service {
-        sfu.lock().await.disconnect_ws(me.conn);
+        sfu.disconnect_ws(me.conn);
     }
+    conn_map
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&me.conn);
 
     // Let a queued close frame go out before tearing down the writer.
     drop(tx);

@@ -1,23 +1,27 @@
-//! macOS: copy an I420 picture into an IOSurface-backed NV12 `CVPixelBuffer`, which
-//! `gpui::surface()` samples on the GPU. One copy (planar U/V interleaved into the CbCr
-//! plane); libvpx has no zero-copy output. VideoToolbox decode (H.264 / HEVC / VP9, M4) hands
-//! over its own pixel buffers instead. M1: draw them from a `CVPixelBufferPool`.
+//! macOS: copy an I420 picture into an IOSurface-backed NV12 `CVPixelBuffer` drawn from a
+//! per-thread `CVPixelBufferPool`, which `gpui::surface()` samples on the GPU. Recycling
+//! buffers from a `CVPixelBufferPool` avoids per-frame kernel IOSurface allocation.
 //!
 //! GPUI's Metal surface pass takes only full-range NV12 (`420f`) and converts with a
 //! full-range BT.601 matrix, while VP8 pictures are limited range (Y 16..=235, CbCr 16..=240),
 //! so the copy expands the levels through two lookup tables on the way in.
 
+use std::cell::RefCell;
 use std::ptr::{self, NonNull};
 
-use objc2_core_foundation::{CFDictionary, CFRetained, CFString};
+use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_video::{
-    CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane,
-    CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
-    CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
-    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVReturnSuccess,
+    CVPixelBuffer, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
+    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferPool,
+    CVPixelBufferUnlockBaseAddress, kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey,
+    kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferPoolMinimumBufferCountKey,
+    kCVPixelBufferWidthKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVReturnSuccess,
 };
 
 use crate::frame::I420Frame;
+
+/// Minimum pre-warmed IOSurface-backed pixel buffers retained per resolution pool.
+const POOL_MIN_BUFFER_COUNT: i32 = 4;
 
 /// Limited-range luma (16..=235) to full range (0..=255), clamped.
 const Y_FULL: [u8; 256] = level_table(16, 219, 0);
@@ -42,6 +46,97 @@ const fn level_table(offset: i32, span: i32, centre: i32) -> [u8; 256] {
     table
 }
 
+struct PixelPool {
+    width: usize,
+    height: usize,
+    pool: CFRetained<CVPixelBufferPool>,
+}
+
+impl PixelPool {
+    fn create(width: usize, height: usize) -> Option<Self> {
+        let empty_io: CFRetained<CFDictionary<CFString, CFString>> =
+            CFDictionary::from_slices(&[], &[]);
+        let fmt_num = CFNumber::new_i32(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange as i32);
+        let w_num = CFNumber::new_i64(width as i64);
+        let h_num = CFNumber::new_i64(height as i64);
+        let min_count = CFNumber::new_i32(POOL_MIN_BUFFER_COUNT);
+
+        // SAFETY: all keys are CoreVideo static CFString constants.
+        let (k_fmt, k_w, k_h, k_io, k_min) = unsafe {
+            (
+                kCVPixelBufferPixelFormatTypeKey,
+                kCVPixelBufferWidthKey,
+                kCVPixelBufferHeightKey,
+                kCVPixelBufferIOSurfacePropertiesKey,
+                kCVPixelBufferPoolMinimumBufferCountKey,
+            )
+        };
+
+        let pb_attrs = CFDictionary::<CFString, CFType>::from_slices(
+            &[k_fmt, k_w, k_h, k_io],
+            &[
+                fmt_num.as_ref(),
+                w_num.as_ref(),
+                h_num.as_ref(),
+                empty_io.as_ref(),
+            ],
+        );
+        let pool_attrs =
+            CFDictionary::<CFString, CFType>::from_slices(&[k_min], &[min_count.as_ref()]);
+
+        let mut raw_pool: *mut CVPixelBufferPool = ptr::null_mut();
+        // SAFETY: out-pointer is valid and attribute dictionaries live across the call.
+        let rc = unsafe {
+            CVPixelBufferPool::create(
+                None,
+                Some(pool_attrs.as_opaque()),
+                Some(pb_attrs.as_opaque()),
+                NonNull::from(&mut raw_pool),
+            )
+        };
+        if rc != kCVReturnSuccess || raw_pool.is_null() {
+            return None;
+        }
+        // SAFETY: CVPixelBufferPoolCreate returned a +1 retained pool.
+        let pool = unsafe { CFRetained::from_raw(NonNull::new(raw_pool)?) };
+        Some(Self {
+            width,
+            height,
+            pool,
+        })
+    }
+
+    fn acquire(&self) -> Option<CFRetained<CVPixelBuffer>> {
+        let mut out: *mut CVPixelBuffer = ptr::null_mut();
+        // SAFETY: out is a valid out-pointer; self.pool is a valid retained pool.
+        let rc = unsafe {
+            CVPixelBufferPool::create_pixel_buffer(None, &self.pool, NonNull::from(&mut out))
+        };
+        if rc != kCVReturnSuccess || out.is_null() {
+            return None;
+        }
+        // SAFETY: CVPixelBufferPoolCreatePixelBuffer returned +1.
+        unsafe { Some(CFRetained::from_raw(NonNull::new(out)?)) }
+    }
+}
+
+thread_local! {
+    static PIXEL_POOL: RefCell<Option<PixelPool>> = const { RefCell::new(None) };
+}
+
+fn acquire_pooled_buffer(width: usize, height: usize) -> Option<CFRetained<CVPixelBuffer>> {
+    PIXEL_POOL.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let needs_new = slot
+            .as_ref()
+            .is_none_or(|p| p.width != width || p.height != height);
+        if needs_new {
+            *slot = PixelPool::create(width, height);
+        }
+        slot.as_ref()?.acquire()
+    })
+}
+
 /// A retained pixel buffer that may cross to the UI thread.
 pub struct PixelBuffer(pub CFRetained<CVPixelBuffer>);
 
@@ -52,31 +147,7 @@ unsafe impl Send for PixelBuffer {}
 impl PixelBuffer {
     pub fn from_i420(frame: &I420Frame) -> Option<Self> {
         let (w, h) = (frame.width as usize, frame.height as usize);
-        let empty: CFRetained<CFDictionary<CFString, CFString>> =
-            CFDictionary::from_slices(&[], &[]);
-        // SAFETY: the key is a CoreVideo constant.
-        let key: &CFString = unsafe { kCVPixelBufferIOSurfacePropertiesKey };
-        let attrs = CFDictionary::<CFString, CFDictionary<CFString, CFString>>::from_slices(
-            &[key],
-            &[&*empty],
-        );
-        let mut out: *mut CVPixelBuffer = ptr::null_mut();
-        // SAFETY: out is a valid out-pointer; attrs lives across the call.
-        let rc = unsafe {
-            CVPixelBufferCreate(
-                None,
-                w,
-                h,
-                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-                Some(attrs.as_opaque()),
-                NonNull::from(&mut out),
-            )
-        };
-        if rc != kCVReturnSuccess || out.is_null() {
-            return None;
-        }
-        // SAFETY: CVPixelBufferCreate returned +1.
-        let buffer = unsafe { CFRetained::from_raw(NonNull::new(out)?) };
+        let buffer = acquire_pooled_buffer(w, h)?;
 
         // SAFETY: locked for writing; the base addresses and strides are valid while locked.
         unsafe {
@@ -162,5 +233,12 @@ mod tests {
             assert_eq!(std::slice::from_raw_parts(c, 6), &[1, 255, 1, 255, 1, 255]);
             CVPixelBufferUnlockBaseAddress(&buffer, CVPixelBufferLockFlags::ReadOnly);
         }
+        // Dropping and requesting another buffer of the same size reuses the pool cleanly.
+        drop(buffer);
+        let second = PixelBuffer::from_i420(&frame)
+            .expect("pooled pixel buffer")
+            .0;
+        assert_eq!(CVPixelBufferGetWidth(&second), 6);
+        assert_eq!(CVPixelBufferGetHeight(&second), 4);
     }
 }

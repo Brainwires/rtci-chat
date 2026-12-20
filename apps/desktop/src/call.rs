@@ -26,15 +26,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rtci_audio::duplex::{AudioDuplex, DuplexError, PlayoutBuffer};
-use rtci_audio::opus::{OpusDecoder, OpusEncoder, OpusSendLimits};
+use rtci_audio::opus::{OpusEncoder, OpusSendLimits};
 use rtci_audio::processing::{ProcessingConfig, new_processor};
 use rtci_audio::source::{NullSink, ToneSource};
 use rtci_audio::{
-    AudioSink, AudioSource, DeviceInfo, FRAME_20MS, MediaError, SAMPLE_RATE, audio_io,
+    AudioSink, AudioSource, DeviceInfo, FRAME_10MS, FRAME_20MS, MediaError, SAMPLE_RATE, audio_io,
 };
 use rtci_capture::{I420Frame, PatternPixel, PatternSource, VideoFormat, VideoSource, camera};
 use rtci_chat_app::{CallMedia, FrameSink, MediaEvent, MediaKind};
+use rtci_chat_rtc::NetEqAudioPlayout;
 use rtci_chat_rtc::rtci::media::io::sample_builder::SampleBuilder;
+use rtci_chat_rtc::rtci::rtp::Packet as RtpPacket;
 use rtci_chat_rtc::rtci::rtp::codec::vp8::Vp8Packet;
 use rtci_video::codec::libvpx::{SvcEncodedFrame, VpxCodec, VpxEncoder, VpxSvcEncoder};
 use rtci_video::encoder::{EncodeError, VideoEncoder as _};
@@ -44,6 +46,10 @@ use crate::receiver::{Stats, decode_loop};
 
 /// The audio thread's cadence.
 const AUDIO_TICK: Duration = Duration::from_millis(5);
+/// Bounded inbound audio RTP queue between tokio receive task and NetEQ on the audio thread.
+const AUDIO_RTP_QUEUE_CAPACITY: usize = 64;
+/// NetEQ playout pull cadence (one 10 ms frame = 480 samples at 48 kHz mono).
+const NETEQ_STEP: Duration = Duration::from_millis(10);
 /// How often a failed audio device is tried again (on the system default).
 const AUDIO_RETRY: Duration = Duration::from_secs(2);
 /// What a muted microphone sends.
@@ -191,6 +197,8 @@ impl CallSession {
             status: Mutex::default(),
         });
         let playout = PlayoutBuffer::new();
+        let (audio_rtp_tx, audio_rtp_rx) =
+            std::sync::mpsc::sync_channel::<RtpPacket>(AUDIO_RTP_QUEUE_CAPACITY);
 
         let video_cmd =
             video.then(|| spawn_video_sender(&frames, &stats, &shared, &self_slot, &options));
@@ -201,6 +209,7 @@ impl CallSession {
                 stats: stats.clone(),
                 shared: shared.clone(),
                 playout: playout.clone(),
+                audio_rtp: audio_rtp_rx,
                 synthetic: options.synthetic,
                 cmds: audio_rx,
             };
@@ -212,7 +221,7 @@ impl CallSession {
             frames.clone(),
             slot.clone(),
             stats.clone(),
-            playout,
+            audio_rtp_tx,
             shared.clone(),
         ));
         slot.set_status(if video {
@@ -484,8 +493,10 @@ impl VideoSender {
                 Ok(Some(e)) => {
                     // The RTP clock follows the real frame times (a camera in low light
                     // slows down; black frames come once a second), not a nominal 30 fps.
+                    // `rtci-chat-rtc` applies `ticks` *before* packetizing this frame, so the
+                    // very first frame passes 0 elapsed ticks (zero off-by-one shift).
                     let now = Instant::now();
-                    let ticks = last_sent.map_or(90_000 / format.fps, |t| rtp_ticks(now - t));
+                    let ticks = last_sent.map_or(0, |t| rtp_ticks(now - t));
                     last_sent = Some(now);
                     if !self.frames.send(MediaKind::Video, e.data, ticks) {
                         break;
@@ -553,6 +564,7 @@ struct AudioWorker {
     stats: Arc<CallStats>,
     shared: Arc<Shared>,
     playout: PlayoutBuffer,
+    audio_rtp: Receiver<RtpPacket>,
     synthetic: bool,
     cmds: Receiver<AudioCmd>,
 }
@@ -638,6 +650,16 @@ impl AudioWorker {
                 None
             }
         };
+        let mut neteq = match NetEqAudioPlayout::with_default_config() {
+            Ok(n) => Some(n),
+            Err(e) => {
+                tracing::warn!("NetEQ init failed: {e}");
+                None
+            }
+        };
+        let mut audio_received = false;
+        let mut next_neteq_pull = Instant::now();
+        let mut pcm_10ms = [0.0f32; FRAME_10MS];
         let mut mic = Slot {
             device: self.open_microphone(microphone.as_deref()),
             wanted: microphone,
@@ -681,6 +703,33 @@ impl AudioWorker {
                 out.retry_at = None;
                 out.wanted = None;
                 out.device = self.open_speaker(None);
+            }
+
+            // Feed any received audio RTP packets into NetEQ (adaptive jitter buffer, Opus
+            // in-band FEC recovery, PLC, WSOLA time-stretching) and pull 10 ms PCM frames.
+            while let Ok(pkt) = self.audio_rtp.try_recv() {
+                if let Some(n) = neteq.as_mut() {
+                    n.push_rtp(now, &pkt);
+                    if !audio_received {
+                        audio_received = true;
+                        next_neteq_pull = now;
+                    }
+                }
+            }
+            if audio_received && let Some(n) = neteq.as_mut() {
+                let mut pulled = 0;
+                while now >= next_neteq_pull && pulled < 4 {
+                    let _decision = n.get_audio_10ms(next_neteq_pull, &mut pcm_10ms);
+                    self.stats
+                        .audio_decoded
+                        .fetch_add(FRAME_10MS as u64, Ordering::Relaxed);
+                    self.playout.push(&pcm_10ms);
+                    next_neteq_pull += NETEQ_STEP;
+                    pulled += 1;
+                }
+                if now.saturating_duration_since(next_neteq_pull) > Duration::from_millis(100) {
+                    next_neteq_pull = now;
+                }
             }
 
             // The contact's Opus parameters (RFC 7587 section 7.1): from the next frame on.
@@ -763,17 +812,17 @@ impl AudioWorker {
     }
 }
 
-/// Receive: VP8 into the decoder thread and the slot, Opus into the playout buffer.
+/// Receive: VP8 into the decoder thread and the slot, Opus RTP into NetEQ on the audio thread.
 async fn receive(
     mut events: tokio::sync::mpsc::Receiver<MediaEvent>,
     frames: FrameSink,
     slot: FrameSlot,
     stats: Arc<CallStats>,
-    playout: PlayoutBuffer,
+    audio_rtp_tx: std::sync::mpsc::SyncSender<RtpPacket>,
     shared: Arc<Shared>,
 ) {
     let (sample_tx, sample_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
-    let (want_tx, mut want_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (want_tx, mut want_rx) = tokio::sync::mpsc::channel::<()>(4);
     let decode = {
         let slot = slot.clone();
         let video = stats.video.clone();
@@ -781,7 +830,6 @@ async fn receive(
             .name("call-vp8-decode".into())
             .spawn(move || decode_loop(sample_rx, want_tx, slot, video, false, None))
     };
-    let mut decoder = OpusDecoder::new().ok();
     let mut builder = SampleBuilder::new(256, Vp8Packet::default(), 90_000);
     let mut video_ssrc = None;
     let mut horizon = None;
@@ -824,12 +872,7 @@ async fn receive(
                 }
                 Some(MediaEvent::Rtp { kind: MediaKind::Audio, packet }) => {
                     stats.audio_packets.fetch_add(1, Ordering::Relaxed);
-                    if let Some(d) = decoder.as_mut()
-                        && let Ok(pcm) = d.decode(&packet.payload)
-                    {
-                        stats.audio_decoded.fetch_add(pcm.len() as u64, Ordering::Relaxed);
-                        playout.push(pcm);
-                    }
+                    let _ = audio_rtp_tx.try_send(packet);
                 }
                 Some(MediaEvent::Track { kind, mime_type }) => {
                     tracing::info!(?kind, %mime_type, "remote track");

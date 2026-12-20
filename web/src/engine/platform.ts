@@ -495,12 +495,30 @@ export interface MediaStreamLike {
   getVideoTracks(): MediaTrack[];
 }
 
+/** Minimal subset of `RTCRtpSendParameters` touched by low-latency call setup. */
+export interface RtpSendParameters {
+  degradationPreference?: "maintain-framerate" | "maintain-resolution" | "balanced";
+  [key: string]: unknown;
+}
+
 /** The part of `RTCRtpSender` the engine uses. */
 export interface RtpSender {
   readonly track: MediaTrack | null;
   replaceTrack(track: MediaTrack | null): Promise<void>;
+  /** Optional: low-latency video sender tuning (`degradationPreference`). */
+  getParameters?(): RtpSendParameters;
+  setParameters?(parameters: RtpSendParameters): Promise<void>;
   /** The DTLS transport it sends on, once descriptions are set (where the browser has it). */
   readonly transport?: DtlsTransport | null;
+}
+
+/** Minimal subset of `RTCRtpReceiver` used for low-latency jitter buffer hints. */
+export interface RtpReceiver {
+  readonly track?: MediaTrack | null;
+  /** W3C `RTCRtpReceiver.jitterBufferTarget` (milliseconds). */
+  jitterBufferTarget?: number | null;
+  /** Chromium legacy `RTCRtpReceiver.playoutDelayHint` (seconds). */
+  playoutDelayHint?: number | null;
 }
 
 /** The part of `RTCDtlsTransport` the engine uses. */
@@ -539,7 +557,9 @@ export interface PeerConnection {
     | null;
   ondatachannel: ((ev: { channel: DataChannel }) => void) | null;
   ontrack:
-    | ((ev: { track: MediaTrack; streams: readonly MediaStreamLike[] }) => void)
+    | ((
+      ev: { track: MediaTrack; streams: readonly MediaStreamLike[]; receiver?: RtpReceiver },
+    ) => void)
     | null;
   createDataChannel(
     label: string,
@@ -550,9 +570,11 @@ export interface PeerConnection {
   setLocalDescription(desc: SessionDescription): Promise<void>;
   setRemoteDescription(desc: SessionDescription): Promise<void>;
   addIceCandidate(candidate: IceCandidateInit): Promise<void>;
-  addTrack(track: MediaTrack, stream: MediaStreamLike): unknown;
-  /** Optional: switching cameras during a call needs it. */
+  addTrack(track: MediaTrack, stream: MediaStreamLike): RtpSender | unknown;
+  /** Optional: switching cameras and tuning sender parameters during a call. */
   getSenders?(): RtpSender[];
+  /** Optional: tuning receiver jitter buffer targets during a call. */
+  getReceivers?(): RtpReceiver[];
   close(): void;
 }
 

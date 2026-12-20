@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::mailbox::MailboxEnvelopeJson;
 use crate::sfu::{AuthorizedMemberJson, SfuLayerSpec, SfuTrackSpec};
+use rtci_chat_sfu::ParticipantRole;
 
 #[derive(Deserialize)]
 pub struct IncomingMessage {
@@ -87,11 +88,15 @@ pub struct IncomingMessage {
     /// Tracks to publish on `sfu_join`.
     #[serde(default)]
     pub tracks: Vec<SfuTrackSpec>,
-    /// SFU participant ID (`hex(device_id)`) on `sfu_leave` / `sfu_layers`.
+    /// Optional participant role on `sfu_join` (`"presenter"` default or `"viewer"`).
+    pub role: Option<ParticipantRole>,
+    /// Opt in to binary WebSocket RTP frames on `sfu_join` (default `false` -> JSON fallback).
+    pub binary_rtp: Option<bool>,
+    /// SFU participant ID (`hex(device_id)`) on `sfu_leave` / `sfu_layers` / `sfu_pause` / `sfu_resume`.
     pub participant_id: Option<String>,
-    /// Track ID on `sfu_rtp` / `sfu_layers`.
+    /// Track ID on `sfu_rtp` / `sfu_layers` / `sfu_pause` / `sfu_resume` / `sfu_pli`.
     pub track_id: Option<String>,
-    /// Simulcast RID on `sfu_rtp`.
+    /// Simulcast RID on `sfu_rtp` / `sfu_pli`.
     pub rid: Option<String>,
     /// Keyframe start flag on `sfu_rtp`.
     pub keyframe_start: Option<bool>,
@@ -100,6 +105,8 @@ pub struct IncomingMessage {
     pub layers: Vec<SfuLayerSpec>,
     /// Subscriber BWE estimate in bps on `sfu_layers`.
     pub bwe_bps: Option<f64>,
+    /// Pause state on `sfu_subscription`.
+    pub paused: Option<bool>,
 }
 
 /// Target account/device to receive an opaque `mls_welcome` frame.
@@ -201,9 +208,12 @@ pub struct OutgoingMessage {
     /// Evicted participant IDs on `sfu_roster_updated`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evicted: Option<Vec<String>>,
-    /// Track ID on `sfu_rtp`.
+    /// Track ID on `sfu_rtp` / `sfu_pli`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub track_id: Option<String>,
+    /// Simulcast RID on `sfu_pli`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rid: Option<String>,
     /// Dominant active speaker participant ID on `sfu_speaker`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speaker: Option<String>,

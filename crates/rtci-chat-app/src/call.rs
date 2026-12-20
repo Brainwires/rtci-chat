@@ -13,6 +13,8 @@
 //! one; with any other peer (today's web app and PWA) the call stays as it was set up and a
 //! camera that is turned off sends black.
 
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rtci_chat_rtc::rtci::peer_connection::state::RTCPeerConnectionState;
@@ -22,7 +24,7 @@ use rtci_chat_rtc::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 /// An unanswered call rings this long (RCP-011 section 4.3).
 pub const RING_TIMEOUT: Duration = Duration::from_secs(60);
@@ -658,39 +660,148 @@ pub(crate) enum OutFrame {
     },
 }
 
+/// Maximum queued outbound video frames per call (drop-oldest / latest-frame semantics).
+pub const CALL_VIDEO_QUEUE_CAPACITY: usize = 4;
+/// Maximum queued outbound audio frames per call (~320 ms at 20 ms/frame, drop-oldest).
+pub const CALL_AUDIO_QUEUE_CAPACITY: usize = 16;
+
+struct QueuedOutFrame {
+    kind: MediaKind,
+    data: Vec<u8>,
+    samples: u32,
+}
+
+#[derive(Default)]
+struct FrameQueueState {
+    audio: VecDeque<QueuedOutFrame>,
+    video: VecDeque<QueuedOutFrame>,
+    request_keyframe: bool,
+    nack_horizon: Option<(u32, Option<u16>)>,
+    closed: bool,
+}
+
+struct FrameQueue {
+    state: Mutex<FrameQueueState>,
+    notify: Notify,
+}
+
+/// Create a bounded drop-oldest media frame channel for one call.
+pub(crate) fn frame_channel() -> (FrameSink, FrameReceiver) {
+    let queue = Arc::new(FrameQueue {
+        state: Mutex::new(FrameQueueState::default()),
+        notify: Notify::new(),
+    });
+    (FrameSink(queue.clone()), FrameReceiver { queue })
+}
+
 /// Sends our encoded frames (cheap to clone; usable from capture threads).
+///
+/// Bounded with drop-oldest (latest-frame) semantics so capture/encode threads never build
+/// multi-second queues when the network or driver slows down.
 #[derive(Clone)]
-pub struct FrameSink(pub(crate) mpsc::UnboundedSender<OutFrame>);
+pub struct FrameSink(Arc<FrameQueue>);
 
 impl FrameSink {
     /// One VP8 frame (`samples` in the 90 kHz clock: 3000 at 30 fps) or one Opus packet
     /// (`samples` at 48 kHz: 960 for 20 ms). Frames sent before the media connection is up
     /// are dropped. False once the call is over.
     pub fn send(&self, kind: MediaKind, data: Vec<u8>, samples: u32) -> bool {
-        self.0
-            .send(OutFrame::Frame {
+        {
+            let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closed {
+                return false;
+            }
+            let (q, cap) = match kind {
+                MediaKind::Audio => (&mut state.audio, CALL_AUDIO_QUEUE_CAPACITY),
+                MediaKind::Video => (&mut state.video, CALL_VIDEO_QUEUE_CAPACITY),
+            };
+            while q.len() >= cap {
+                q.pop_front();
+            }
+            q.push_back(QueuedOutFrame {
                 kind,
                 data,
                 samples,
-            })
-            .is_ok()
+            });
+        }
+        self.0.notify.notify_one();
+        true
     }
 
     /// Ask the contact for a keyframe (our decoder lost its reference).
     pub fn request_keyframe(&self) -> bool {
-        self.0.send(OutFrame::RequestKeyframe).is_ok()
+        {
+            let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closed {
+                return false;
+            }
+            state.request_keyframe = true;
+        }
+        self.0.notify.notify_one();
+        true
     }
 
     /// The oldest sequence number of the contact's stream `ssrc` our receive path can still
     /// use (its sample builder's `nack_horizon()`, given after popping): no retransmission is
     /// asked for before it ([`rtci_chat_rtc::RtcHandle::set_nack_horizon`]).
     pub fn set_nack_horizon(&self, ssrc: u32, oldest_useful: Option<u16>) -> bool {
-        self.0
-            .send(OutFrame::NackHorizon {
-                ssrc,
-                oldest_useful,
-            })
-            .is_ok()
+        {
+            let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closed {
+                return false;
+            }
+            state.nack_horizon = Some((ssrc, oldest_useful));
+        }
+        self.0.notify.notify_one();
+        true
+    }
+}
+
+/// Receiving end of [`frame_channel`]; dropping it closes the channel so [`FrameSink::send`]
+/// returns `false`.
+pub(crate) struct FrameReceiver {
+    queue: Arc<FrameQueue>,
+}
+
+impl FrameReceiver {
+    async fn recv(&mut self) -> Option<OutFrame> {
+        loop {
+            let notified = self.queue.notify.notified();
+            {
+                let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.request_keyframe {
+                    state.request_keyframe = false;
+                    return Some(OutFrame::RequestKeyframe);
+                }
+                if let Some((ssrc, oldest_useful)) = state.nack_horizon.take() {
+                    return Some(OutFrame::NackHorizon {
+                        ssrc,
+                        oldest_useful,
+                    });
+                }
+                if let Some(f) = state.audio.pop_front().or_else(|| state.video.pop_front()) {
+                    return Some(OutFrame::Frame {
+                        kind: f.kind,
+                        data: f.data,
+                        samples: f.samples,
+                    });
+                }
+                if state.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for FrameReceiver {
+    fn drop(&mut self) {
+        let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        state.audio.clear();
+        state.video.clear();
+        self.queue.notify.notify_waiters();
     }
 }
 
@@ -701,7 +812,7 @@ pub struct CallMedia {
 }
 
 /// Forward a call's outgoing frames to its connection until either side goes away.
-pub(crate) async fn pump_frames(mut rx: mpsc::UnboundedReceiver<OutFrame>, tx: FrameSender) {
+pub(crate) async fn pump_frames(mut rx: FrameReceiver, tx: FrameSender) {
     while let Some(f) = rx.recv().await {
         let sent = match f {
             OutFrame::Frame {
@@ -1174,5 +1285,43 @@ mod tests {
         assert_eq!(video_bitrate_for(300_000), 198_000);
         assert_eq!(video_bitrate_for(1_080_000), 900_000);
         assert_eq!(video_bitrate_for(50_000), 30_000);
+    }
+
+    #[tokio::test]
+    async fn frame_channel_bounds_video_queue_with_drop_oldest_and_prioritizes_control() {
+        let (sink, mut rx) = frame_channel();
+        for i in 0u8..12 {
+            assert!(sink.send(MediaKind::Video, vec![i], 3000));
+        }
+        assert!(sink.request_keyframe());
+        assert!(sink.send(MediaKind::Audio, vec![99], 960));
+
+        // Control (keyframe request) and audio drain before video.
+        assert!(matches!(rx.recv().await, Some(OutFrame::RequestKeyframe)));
+        assert!(matches!(
+            rx.recv().await,
+            Some(OutFrame::Frame {
+                kind: MediaKind::Audio,
+                ref data,
+                samples: 960
+            }) if data == &[99]
+        ));
+
+        // Only the newest CALL_VIDEO_QUEUE_CAPACITY video frames remain.
+        let mut vids = Vec::new();
+        for _ in 0..CALL_VIDEO_QUEUE_CAPACITY {
+            match rx.recv().await {
+                Some(OutFrame::Frame {
+                    kind: MediaKind::Video,
+                    data,
+                    ..
+                }) => vids.push(data[0]),
+                other => panic!("expected video frame, got {other:?}"),
+            }
+        }
+        assert_eq!(vids, vec![8, 9, 10, 11]);
+
+        drop(rx);
+        assert!(!sink.send(MediaKind::Video, vec![0], 3000));
     }
 }

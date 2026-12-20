@@ -73,32 +73,57 @@ impl Presentable {
 struct SlotInner {
     latest: Option<Presentable>,
     sequence: u64,
+    version: u64,
     status: String,
     width: u32,
     height: u32,
 }
 
+struct SlotShared {
+    inner: Mutex<SlotInner>,
+    notify: tokio::sync::Notify,
+}
+
+impl Default for SlotShared {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::default(),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+}
+
 /// The latest-frame slot: the media thread overwrites, the UI takes. A late frame is simply
-/// replaced, never queued.
+/// replaced, never queued. Wakes waiting UI tasks on new frames or status updates without
+/// periodic polling.
 #[derive(Clone, Default)]
-pub struct FrameSlot(Arc<Mutex<SlotInner>>);
+pub struct FrameSlot(Arc<SlotShared>);
 
 impl FrameSlot {
     pub fn publish(&self, frame: Presentable, width: u32, height: u32) {
-        let mut inner = self.0.lock().unwrap();
-        inner.latest = Some(frame);
-        inner.sequence += 1;
-        inner.width = width;
-        inner.height = height;
+        {
+            let mut inner = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.latest = Some(frame);
+            inner.sequence += 1;
+            inner.version += 1;
+            inner.width = width;
+            inner.height = height;
+        }
+        self.0.notify.notify_waiters();
     }
 
     pub fn set_status(&self, status: impl Into<String>) {
-        self.0.lock().unwrap().status = status.into();
+        {
+            let mut inner = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.status = status.into();
+            inner.version += 1;
+        }
+        self.0.notify.notify_waiters();
     }
 
     /// (frames published so far, status line, last size)
     pub fn info(&self) -> (u64, String, u32, u32) {
-        let inner = self.0.lock().unwrap();
+        let inner = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
         (
             inner.sequence,
             inner.status.clone(),
@@ -107,8 +132,41 @@ impl FrameSlot {
         )
     }
 
+    /// Monotonic update version (incremented on every frame publish or status change).
+    pub fn version(&self) -> u64 {
+        self.0
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .version
+    }
+
+    /// Suspend until `version()` advances past `seen_version`, returning the new version.
+    pub async fn wait_for_update(&self, seen_version: u64) -> u64 {
+        loop {
+            let notified = self.0.notify.notified();
+            {
+                let v = self
+                    .0
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .version;
+                if v != seen_version {
+                    return v;
+                }
+            }
+            notified.await;
+        }
+    }
+
     pub fn take(&self) -> Option<Presentable> {
-        self.0.lock().unwrap().latest.take()
+        self.0
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .latest
+            .take()
     }
 }
 
