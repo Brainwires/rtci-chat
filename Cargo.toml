@@ -29,7 +29,7 @@ members = [
 exclude = ["apps/desktop"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.91"
@@ -54,18 +54,18 @@ rtci-chat-transfer = { path = "crates/rtci-chat-transfer" }
 # Realtime engine: `rtci`, Brainwires' fork of webrtc-rs/rtc (sans-I/O), renamed from `rtc`.
 # Its DTLS / SRTP provider is ring (C and assembly); the E2EE layer stays pure Rust.
 # Released on crates.io; the exact version is pinned in Cargo.lock.
-rtci = "1.2.0"
+rtci = "1.3.0"
 # The engine's socket driver: `PeerDriver` (a whole peer connection over sockets it owns) on an
 # async runtime (`TokioRuntime`; `MockRuntime`, virtual time and an in-memory network, for
 # rtci-chat-simnet). Same release as `rtci`.
-rtci-stream-driver = { version = "1.2.0", default-features = false, features = ["peer", "runtime-tokio"] }
-rtci-audio = { version = "1.2.0", default-features = false }
-rtci-capture = { version = "1.2.0", default-features = false }
-rtci-sframe = { version = "1.2.0", default-features = false }
-rtci-sfu = { version = "1.2.0", default-features = false }
-rtci-simnet = { version = "1.2.0", default-features = false }
-rtci-turn = { version = "1.2.0", default-features = false }
-rtci-video = { version = "1.2.0", default-features = false }
+rtci-stream-driver = { version = "1.3.0", default-features = false, features = ["peer", "runtime-tokio"] }
+rtci-audio = { version = "1.3.0", default-features = false }
+rtci-capture = { version = "1.3.0", default-features = false }
+rtci-sframe = { version = "1.3.0", default-features = false }
+rtci-sfu = { version = "1.3.0", default-features = false }
+rtci-simnet = { version = "1.3.0", default-features = false }
+rtci-turn = { version = "1.3.0", default-features = false }
+rtci-video = { version = "1.3.0", default-features = false }
 
 # Crypto
 x25519-dalek = { version = "3", features = ["static_secrets"] }

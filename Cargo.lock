@@ -3609,9 +3609,9 @@ dependencies = [
 
 [[package]]
 name = "rtci"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a821aaa67e338e8b765b5e78eafdc211143b01689bc4f6b7f5b6d94ea635542f"
+checksum = "5db0c0848556886a2ec157e95388e942fde940ccf8cfdc6e3c3817a88fb491fa"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3649,9 +3649,9 @@ dependencies = [
 
 [[package]]
 name = "rtci-audio"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b369d8dab33a15e26b409ade28bab342219c4f861fb34175cb69fe301d8ac84"
+checksum = "9117e41e91d99531d3dba0c2bd5ca9134f71a876538446851581dbec399bc043"
 dependencies = [
  "opus-rs",
  "rtci-rtp",
@@ -3660,9 +3660,9 @@ dependencies = [
 
 [[package]]
 name = "rtci-capture"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50850f817ca24bc037757e19a7b4a820d99ae3bddf73f0cff925ebcbea7dd526"
+checksum = "b50ef881d876a81858a5179e50060398f673c6c9da30a3f09d844c0002cd8495"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3671,7 +3671,7 @@ dependencies = [
 
 [[package]]
 name = "rtci-chat-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -3728,7 +3728,7 @@ dependencies = [
 
 [[package]]
 name = "rtci-chat-clause"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3763,7 +3763,7 @@ dependencies = [
 
 [[package]]
 name = "rtci-chat-conformance"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3817,7 +3817,7 @@ dependencies = [
 
 [[package]]
 name = "rtci-chat-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3851,7 +3851,7 @@ dependencies = [
 
 [[package]]
 name = "rtci-chat-crypto"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "argon2",
@@ -3879,7 +3879,7 @@ dependencies = [
 
 [[package]]
 name = "rtci-chat-ffi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "chacha20poly1305 0.10.1",
@@ -3901,7 +3901,7 @@ dependencies = [
 
 [[package]]
 name = "rtci-chat-mesh"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "ciborium",
@@ -3926,7 +3926,7 @@ dependencies = [
 
 [[package]]
 name = "rtci-chat-mls"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ciborium",
  "getrandom 0.2.17",
@@ -3950,7 +3950,7 @@ dependencies = [
 
 [[package]]
 name = "rtci-chat-protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ciborium",
  "ed25519-dalek 2.2.0",
@@ -3969,7 +3969,7 @@ dependencies = [
 
 [[package]]
 name = "rtci-chat-relay"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4000,7 +4000,7 @@ dependencies = [
 
 [[package]]
 name = "rtci-chat-relay-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -4041,7 +4041,7 @@ dependencies = [
 
 [[package]]
 name = "rtci-chat-rtc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "rtci",
@@ -4059,7 +4059,7 @@ dependencies = [
 
 [[package]]
 name = "rtci-chat-sframe"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "getrandom 0.2.17",
@@ -4078,7 +4078,7 @@ dependencies = [
 
 [[package]]
 name = "rtci-chat-sfu"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "ciborium",
@@ -4101,7 +4101,7 @@ dependencies = [
 
 [[package]]
 name = "rtci-chat-simnet"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "rtci-audio",
@@ -4118,7 +4118,7 @@ dependencies = [
 
 [[package]]
 name = "rtci-chat-store"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hex",
  "keyring",
@@ -4134,7 +4134,7 @@ dependencies = [
 
 [[package]]
 name = "rtci-chat-transfer"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chacha20poly1305 0.10.1",
  "ciborium",
@@ -4151,7 +4151,7 @@ dependencies = [
 
 [[package]]
 name = "rtci-chat-transport"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4177,7 +4177,7 @@ dependencies = [
 
 [[package]]
 name = "rtci-chat-wasm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ciborium",
  "console_error_panic_hook",
@@ -4212,9 +4212,9 @@ dependencies = [
 
 [[package]]
 name = "rtci-crypto"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6dffc0492c3a7fe71e60d8987eafc7887acd28d8b74b483e4296bea31fccf490"
+checksum = "273ba2da2ab6abed9aa53fa6c5718a59b3ead312e5b32f6956012135ea9ca887"
 dependencies = [
  "aes 0.8.4",
  "aes 0.9.4",
@@ -4237,9 +4237,9 @@ dependencies = [
 
 [[package]]
 name = "rtci-datachannel"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53672c0ea663d4df16b794ccb92753806f5f4294a08f6b038f67a6bc287ca23f"
+checksum = "49666a226515bc6a9133ca3af0bd31eb4466a27ab0f934a4239f20bfc4dd10f2"
 dependencies = [
  "bytes",
  "log",
@@ -4251,9 +4251,9 @@ dependencies = [
 
 [[package]]
 name = "rtci-dtls"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b26efd1339ca07d45c6dcf7385a116dd3176510a7082428ce07e5f77b7291551"
+checksum = "da7edb5564ee91bd992e7a1e3f19f1dbad125fcab5a81e6296d338b36857812f"
 dependencies = [
  "bytecheck",
  "byteorder",
@@ -4274,9 +4274,9 @@ dependencies = [
 
 [[package]]
 name = "rtci-ice"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3f20625e8076e91bda1b25ccaadca0bf6b2ff7b30cc8096a0bb472803aae6c1"
+checksum = "ee71227dfe99f37173e1f5001ccbf62b2c6b24ed753ad3bb99db827ebe35101d"
 dependencies = [
  "bytes",
  "crc",
@@ -4295,9 +4295,9 @@ dependencies = [
 
 [[package]]
 name = "rtci-interceptor"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95b52ff70da5d5d2bd8f3ebe7bd1789b235d4b642fab11facfb1c3989050fa2e"
+checksum = "a09efff80213f13329f54d414fdf009b90b04c8182a7b3c03b4665ab1d14995c"
 dependencies = [
  "bytes",
  "log",
@@ -4312,9 +4312,9 @@ dependencies = [
 
 [[package]]
 name = "rtci-interceptor-derive"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db114474a92c7a7ba6f2f60b82e7953ba756efd6c3a7dee9236f54bb92cd9a11"
+checksum = "0e94758b7da9077e2b23b09bbd5f1c6eebf61bd5b861bad4c02886a63e6c35ad"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4323,9 +4323,9 @@ dependencies = [
 
 [[package]]
 name = "rtci-mdns"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51673abb08290f64b17d679bf8fa770fe8f7e46965063859d500b261540c32b7"
+checksum = "de36bbf539ecb8540ef73c652e1df22a78d733a08c7d8b6924732037916c9f5d"
 dependencies = [
  "bytes",
  "log",
@@ -4337,9 +4337,9 @@ dependencies = [
 
 [[package]]
 name = "rtci-media"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c063b2d981be2f9150b7d33e0dbad02d169437e1825987c86314fe68f5a761f"
+checksum = "590ba34cbd8dffed1f858ad3808b4619958e3f793ddd612c7c48f0854c827b42"
 dependencies = [
  "byteorder",
  "bytes",
@@ -4365,9 +4365,9 @@ dependencies = [
 
 [[package]]
 name = "rtci-rtcp"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b30464d4c9107d6523ba7b5a778bd433f33dca6cc309350ba99defd5555057e6"
+checksum = "a550a710dcd314390334bc1b92f47b5d4e39eb3176a166162e46e50b3de098c2"
 dependencies = [
  "bytes",
  "rtci-shared",
@@ -4376,9 +4376,9 @@ dependencies = [
 
 [[package]]
 name = "rtci-rtp"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78fe28e31e79a38f1398bf7ace2d7dad66966b4062df473e3032489481e5bd23"
+checksum = "0d4614f5d0aace38b0a82939c4cd830de99a477966a85fd0b3519fd38842ce7c"
 dependencies = [
  "bytes",
  "memchr",
@@ -4390,9 +4390,9 @@ dependencies = [
 
 [[package]]
 name = "rtci-sctp"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b896e7fe313a736189224335de968a0f08c0b52aba277e0e4ccb38a65f5268ff"
+checksum = "a22c6beba77f7c5ac59bc3c241cca05cf0ba0c3bfe32e42f23e1714de1021cf3"
 dependencies = [
  "bytes",
  "crc32c",
@@ -4407,9 +4407,9 @@ dependencies = [
 
 [[package]]
 name = "rtci-sdp"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0922c502d564315242013a35d6fb6b43de3589c50ce22f6c35aec2b72bd61085"
+checksum = "f6e576ae81856448e6a29bcfb9c6f701bb8946a4734d10ca61488a8b6dfd7ad4"
 dependencies = [
  "rand 0.10.4",
  "rtci-shared",
@@ -4419,9 +4419,9 @@ dependencies = [
 
 [[package]]
 name = "rtci-sframe"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46c81f9faefb301862cdff19a009210a76ab3dad104f463cc7390a1f59ce2b1b"
+checksum = "8c28ad6e9c807e1c7bdc42bb3009a98993a48e14559b56a600226e7f451bb92d"
 dependencies = [
  "rtci-crypto",
  "thiserror 2.0.21",
@@ -4430,9 +4430,9 @@ dependencies = [
 
 [[package]]
 name = "rtci-sfu"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6738a91276450a77a61d551d16a19deeb7d83ef66c1fd2e39dc67bf971215f8a"
+checksum = "5c9b0e7aac1e46f8864f09c9785f93094a338b388f82cf8f90a7238fd64707e8"
 dependencies = [
  "bytes",
  "log",
@@ -4443,9 +4443,9 @@ dependencies = [
 
 [[package]]
 name = "rtci-shared"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d1c49cd1131fbb9eac59b5b27abd997baa02d089a923a083b378af74b9c1414"
+checksum = "75b5514dbe1d70861314a0aadedfd5fc349b705b539cef31ac6ecaa6243b88a1"
 dependencies = [
  "bitflags 1.3.2",
  "bytes",
@@ -4460,9 +4460,9 @@ dependencies = [
 
 [[package]]
 name = "rtci-simnet"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ab40b50b564eb7b158c2e8bbd9ddc4e4913c46c8a7277363ab0616ba92d8ae4"
+checksum = "96593817a5902ca1db4192c5c71c70c5dd03bf32ce2fb78706b7586c8b0ffd05"
 dependencies = [
  "rtci-shared",
  "rtci-stream-driver",
@@ -4470,9 +4470,9 @@ dependencies = [
 
 [[package]]
 name = "rtci-srtp"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "58f6c93f689dcb114a0c4177ae443cfcec80041d3a4f75e838959655db6a27fa"
+checksum = "87979b3f3b4895119079d58fdaa8c729c02cb792aa055be8ef172235c5f79b42"
 dependencies = [
  "bytes",
  "rtci-crypto",
@@ -4485,9 +4485,9 @@ dependencies = [
 
 [[package]]
 name = "rtci-stream-driver"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f68ce2c03794779a67b8f183fc6a93510e79661a2a0bbbfb7656cc51ffe1944a"
+checksum = "e3721a85f929d1914651def3247d233acd916ab974f1e8edcadf9c4a63cb0c08"
 dependencies = [
  "async-channel",
  "async-task",
@@ -4504,9 +4504,9 @@ dependencies = [
 
 [[package]]
 name = "rtci-stun"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49b86e58447948541b1c80f662ea368bb72aad9bee39ae96de2a2032a541c112"
+checksum = "4a6314f23eef176d3cac1984a4801655dc3f8f722fec54c209c0bc4268138ac6"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4523,9 +4523,9 @@ dependencies = [
 
 [[package]]
 name = "rtci-turn"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5fa841edf4cb555f32434c90a3b6f40158e7e977a6906b88b7ae8c8379d5213"
+checksum = "415250774519a58e8200cbf705b38af2b965885e2dee0d558576311d72479699"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4533,15 +4533,16 @@ dependencies = [
  "rtci-crypto",
  "rtci-shared",
  "rtci-stun",
+ "rustls",
  "sansio",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "rtci-video"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "afa1a8594f67d8bcbcd718e1cb39f53e942e41ad1d3280999f61ccfc5c37fc27"
+checksum = "98b00098d32d9bc9e160cb59e811dabad805df631826ba3b58632ad605e82b79"
 dependencies = [
  "bytes",
  "libloading",
