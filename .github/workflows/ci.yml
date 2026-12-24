@@ -138,9 +138,14 @@ jobs:
       # rtci-chat-simnet) share a serial group of two in .config/nextest.toml. Doctests are
       # not nextest's: cargo test --doc runs them.
       - name: Tests (nextest)
+        env:
+          CARGO_BUILD_JOBS: "2"
+          NEXTEST_TEST_THREADS: "2"
         run: cargo nextest run --workspace --no-fail-fast
       - name: Doctests
         if: ${{ !cancelled() }}
+        env:
+          CARGO_BUILD_JOBS: "2"
         run: cargo test --workspace --doc
 
   clippy:

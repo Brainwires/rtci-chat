@@ -115,6 +115,8 @@ jobs:
       # are what finds their bugs; ASan would only watch the dependencies' unsafe code.
       - name: Build every target
         working-directory: fuzz
+        env:
+          CARGO_BUILD_JOBS: "2"
         run: cargo fuzz build --sanitizer none --target x86_64-unknown-linux-gnu
       - name: Run
         working-directory: fuzz
@@ -128,7 +130,7 @@ jobs:
             echo "::group::$t (${SECONDS_EACH}s)"
             mkdir -p "corpus/$t"
             if ! cargo fuzz run --sanitizer none --target x86_64-unknown-linux-gnu "$t" "corpus/$t" "seeds/$t" -- \
-                -max_total_time="$SECONDS_EACH" -rss_limit_mb=2048 -max_len=16384 -print_final_stats=1; then
+                -max_total_time="$SECONDS_EACH" -rss_limit_mb=1536 -max_len=16384 -print_final_stats=1; then
               failed="$failed $t"
             fi
             echo "::endgroup::"
