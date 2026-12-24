@@ -59,10 +59,30 @@ env:
   RUSTFLAGS: -Clinker-features=-lld
 
 jobs:
+  runners:
+    name: pick runners
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name != 'pull_request_target' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      plan: ${{ steps.pick.outputs.plan }}
+    steps:
+      - id: pick
+        uses: Brainwires/.github/actions/pick-runners@7475d2c4523faa74d428c3607a8fe195c1f782ac # pick-runners
+        with:
+          jobs: fuzz=linux-x64
+          vars: ${{ toJSON(vars) }}
+
   fuzz:
     name: Fuzz (build all, run each)
-    # runners-first: the self-hosted pools serve only push / dispatch runs of allowlisted refs (ops/runners/allowlist.json) and this runs on pull_request too, like ci.yml
-    runs-on: ubuntu-latest
+    needs: [runners]
+    if: ${{ !cancelled() && needs.runners.result != 'failure' }}
+    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').fuzz || 'ubuntu-latest' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7.0.1
